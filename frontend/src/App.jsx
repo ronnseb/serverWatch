@@ -224,8 +224,8 @@ function App() {
 
   const uptime = metrics ? formatDuration(metrics.uptime_seconds) : null
   const updatedTime = lastUpdated
-    ? lastUpdated.toLocaleTimeString([], {
-      hour: '2-digit',
+    ? lastUpdated.toLocaleTimeString(['en-GB'], {
+	hour: '2-digit',
       minute: '2-digit',
       second: '2-digit',
     })
