@@ -168,6 +168,234 @@ function ContainerTable({ containers }) {
   )
 }
 
+function AiPanel() {
+  const [status, setStatus] = useState(null)
+  const [analysis, setAnalysis] = useState(null)
+  const [analysisLoading, setAnalysisLoading] = useState(false)
+  const [analysisError, setAnalysisError] = useState('')
+  const [question, setQuestion] = useState('')
+  const [chatLoading, setChatLoading] = useState(false)
+  const [chatError, setChatError] = useState('')
+  const [messages, setMessages] = useState([])
+
+  useEffect(() => {
+    let active = true
+    const fetchStatus = () => {
+      fetch(`${API_BASE_URL}/ai/status`)
+        .then((response) => {
+          if (!response.ok) throw new Error('Unable to check AI status')
+          return response.json()
+        })
+        .then((data) => {
+          if (active) setStatus(data)
+        })
+        .catch(() => {
+          if (active) {
+            setStatus({
+              status: 'offline',
+              model: 'qwen2.5:3b',
+              model_available: false,
+            })
+          }
+        })
+    }
+
+    fetchStatus()
+    const interval = setInterval(fetchStatus, 30000)
+    return () => {
+      active = false
+      clearInterval(interval)
+    }
+  }, [])
+
+  useEffect(() => {
+    fetch(`${API_BASE_URL}/ai/insights?limit=1`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Unable to load previous analysis')
+        return response.json()
+      })
+      .then((insights) => {
+        if (insights.length > 0) setAnalysis(insights[0])
+      })
+      .catch((error) => {
+        setAnalysisError(error.message || 'Unable to load previous analysis')
+      })
+  }, [])
+
+  async function requestJson(path, options) {
+    const response = await fetch(`${API_BASE_URL}${path}`, options)
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      throw new Error(body.detail || `Request failed (${response.status})`)
+    }
+    return body
+  }
+
+  async function analyzeServer() {
+    setAnalysisLoading(true)
+    setAnalysisError('')
+    try {
+      setAnalysis(await requestJson('/ai/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hours: 24 }),
+      }))
+    } catch (error) {
+      setAnalysisError(error.message || 'Unable to analyze the server')
+    } finally {
+      setAnalysisLoading(false)
+    }
+  }
+
+  async function sendQuestion(event) {
+    event.preventDefault()
+    const message = question.trim()
+    if (!message || chatLoading) return
+
+    setQuestion('')
+    setChatError('')
+    setMessages((current) => [...current, { role: 'user', text: message }])
+    setChatLoading(true)
+    try {
+      const answer = await requestJson('/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, hours: 24 }),
+      })
+      setMessages((current) => [...current, {
+        role: 'assistant',
+        text: answer.response,
+      }])
+    } catch (error) {
+      setChatError(error.message || 'Unable to get an AI response')
+    } finally {
+      setChatLoading(false)
+    }
+  }
+
+  const statusLabel = status?.status === 'online'
+    ? 'Online'
+    : status?.status === 'model_unavailable'
+      ? 'Model unavailable'
+      : status?.status === 'offline'
+        ? 'Offline'
+        : 'Checking'
+
+  return (
+    <section className="ai-panel" aria-labelledby="ai-heading">
+      <header className="ai-header">
+        <div>
+          <p className="eyebrow">Local Ollama · read-only</p>
+          <h2 id="ai-heading">ServerWatch AI</h2>
+        </div>
+        <div className={`ai-status ai-status--${status?.status || 'checking'}`} role="status">
+          <span className="status-dot" aria-hidden="true" />
+          <span>{statusLabel}</span>
+          <code>{status?.model || 'qwen2.5:3b'}</code>
+        </div>
+      </header>
+
+      <div className="ai-grid">
+        <article className="ai-card">
+          <div className="ai-card-heading">
+            <div>
+              <p className="eyebrow">Manual report · last 24 hours</p>
+              <h3>Server analysis</h3>
+            </div>
+            <button
+              className="ai-button"
+              type="button"
+              onClick={analyzeServer}
+              disabled={analysisLoading || status?.status !== 'online'}
+            >
+              {analysisLoading && <span className="loading-indicator" aria-hidden="true" />}
+              {analysisLoading ? 'Analyzing…' : 'Analyze server'}
+            </button>
+          </div>
+
+          {analysisError && <p className="ai-error" role="alert">{analysisError}</p>}
+          {analysis ? (
+            <div className="analysis-content">
+              <div className="analysis-title">
+                <h4>{analysis.title}</h4>
+                <span className={`severity severity--${analysis.severity}`}>
+                  {analysis.severity}
+                </span>
+              </div>
+              <p>{analysis.explanation}</p>
+              <div className="recommendation">
+                <span>Suggested next step</span>
+                <p>{analysis.recommendation}</p>
+              </div>
+              <footer className="analysis-meta">
+                <span>{analysis.created_at
+                  ? `Generated ${new Date(analysis.created_at * 1000).toLocaleString()}`
+                  : 'Saved analysis'}</span>
+                <code>{analysis.model_name || status?.model || 'qwen2.5:3b'}</code>
+              </footer>
+            </div>
+          ) : (
+            !analysisError && (
+              <p className="ai-empty">
+                Request an analysis to review current metrics, available history, Docker status,
+                and monitoring events.
+              </p>
+            )
+          )}
+        </article>
+
+        <article className="ai-card ai-chat-card">
+          <div className="ai-card-heading">
+            <div>
+              <p className="eyebrow">Ask about this host</p>
+              <h3>AI chat</h3>
+            </div>
+          </div>
+          <div className="chat-messages" aria-live="polite">
+            {messages.length === 0 && (
+              <p className="ai-empty">
+                Ask about CPU, memory, disk trends, server health, or Docker containers.
+              </p>
+            )}
+            {messages.map((message, index) => (
+              <div className={`chat-message chat-message--${message.role}`} key={index}>
+                <span>{message.role === 'user' ? 'You' : 'ServerWatch AI'}</span>
+                <p>{message.text}</p>
+              </div>
+            ))}
+            {chatLoading && (
+              <p className="chat-pending" role="status">
+                <span className="loading-indicator" aria-hidden="true" />
+                Waiting for the local model…
+              </p>
+            )}
+          </div>
+          {chatError && <p className="ai-error" role="alert">{chatError}</p>}
+          <form className="chat-form" onSubmit={sendQuestion}>
+            <label className="visually-hidden" htmlFor="ai-question">Ask ServerWatch AI</label>
+            <input
+              id="ai-question"
+              type="text"
+              maxLength={1000}
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+              placeholder="Ask a question about your server…"
+              disabled={chatLoading || status?.status !== 'online'}
+            />
+            <button
+              className="ai-button"
+              type="submit"
+              disabled={chatLoading || !question.trim() || status?.status !== 'online'}
+            >
+              Send
+            </button>
+          </form>
+        </article>
+      </div>
+    </section>
+  )
+}
+
 function App() {
   const [metrics, setMetrics] = useState(null)
   const [connected, setConnected] = useState(false)
@@ -361,6 +589,8 @@ function App() {
           <ContainerTable containers={containers} />
         )}
       </section>
+
+      <AiPanel />
     </main>
   )
 }

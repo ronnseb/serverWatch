@@ -4,9 +4,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-
-DB_PATH = Path("/mnt/mirror/serverwatch/data/serverwatch.db")
-
+DB_PATH = Path(__file__).resolve().parent / "data" / "serverwatch.db"
 METRICS_RETENTION_DAYS = 90
 
 
@@ -410,3 +408,63 @@ def insert_insight(
         ))
 
         return cursor.lastrowid
+
+
+def get_container_history(hours=24, limit=500):
+    """Return stored Docker measurements for the requested period."""
+    if not 1 <= hours <= METRICS_RETENTION_DAYS * 24:
+        raise ValueError("Hours must be between 1 and 2160.")
+
+    cutoff = int(time.time()) - hours * 3600
+
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT timestamp, container_id, container_name, image,
+                   status, health_status, cpu_percent, memory_usage_bytes,
+                   memory_limit_bytes, restart_count, exit_code
+            FROM container_metrics
+            WHERE timestamp >= ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+        """, (cutoff, limit)).fetchall()
+
+        return [dict(row) for row in reversed(rows)]
+
+
+def get_events(hours=24, limit=50):
+    """Return recent monitoring events for the requested period."""
+    if not 1 <= hours <= METRICS_RETENTION_DAYS * 24:
+        raise ValueError("Hours must be between 1 and 2160.")
+
+    cutoff = int(time.time()) - hours * 3600
+
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT timestamp, event_type, severity, title, description,
+                   source, container_id, metric_name, metric_value,
+                   threshold_value, resolved
+            FROM events
+            WHERE timestamp >= ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+        """, (cutoff, limit)).fetchall()
+
+        return [dict(row) for row in rows]
+
+
+def get_insights(limit=20):
+    """Return the most recently generated AI insights."""
+    if not 1 <= limit <= 100:
+        raise ValueError("Limit must be between 1 and 100.")
+
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT id, created_at, period_start, period_end,
+                   insight_type, severity, title, explanation,
+                   recommendation, evidence_json, model_name
+            FROM insights
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+
+        return [dict(row) for row in rows]
