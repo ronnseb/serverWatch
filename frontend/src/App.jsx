@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { streamNdjsonResponse } from './aiRequest.js'
 import './App.css'
 
-const API_BASE_URL = 'http://100.110.65.94:8000'
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return null
@@ -12,6 +13,11 @@ function formatDuration(seconds) {
   return days > 0 ? `${days}d ${hours}h ${minutes}m` : `${hours}h ${minutes}m`
 }
 
+function formatElapsed(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return null
+  return seconds < 1 ? `${Math.round(seconds * 1000)} ms` : `${seconds.toFixed(1)} s`
+}
+
 function formatMemory(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return '—'
   const mebibytes = bytes / 1024 / 1024
@@ -20,51 +26,44 @@ function formatMemory(bytes) {
     : `${mebibytes.toFixed(1)} MiB`
 }
 
-function InfoTooltip({ label, align = 'left', children }) {
-  const tooltipId = `metric-info-${label.toLowerCase().replaceAll(' ', '-')}`
+function formatDetailBytes(bytes) {
+  return Number.isFinite(bytes) && bytes >= 0 ? formatBytes(bytes) : 'Unavailable'
+}
 
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+  return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`
+}
+
+function formatRate(bytesPerSecond) {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond < 0) return '—'
+  return `${formatBytes(bytesPerSecond)}/s`
+}
+
+function ResourceInfo({ label, children }) {
   return (
-    <details className={`metric-info metric-info--${align}`}>
-      <summary aria-label={`${label} information`} aria-describedby={tooltipId}>
-        <span aria-hidden="true">i</span>
-      </summary>
-      <span className="metric-tooltip" id={tooltipId} role="tooltip">
-        {children}
-      </span>
+    <details className="resource-info">
+      <summary aria-label={`${label} information`}>i</summary>
+      <span className="resource-tooltip" role="tooltip">{children}</span>
     </details>
   )
 }
 
-function Gauge({ value, label, detail, info, align }) {
-  const hasValue = value !== null && value !== undefined && Number.isFinite(Number(value))
-  const safeValue = hasValue ? Math.min(100, Math.max(0, Number(value))) : 0
-
+function ResourcePanel({ title, tooltip, className = '', children }) {
   return (
-    <article className="metric-card">
-      <div className="metric-heading">
-        <div className="metric-label-line">
-          <h2 className="metric-label">{label}</h2>
-          <InfoTooltip label={label} align={align}>{info}</InfoTooltip>
-        </div>
-        <p className="metric-detail">{detail}</p>
-      </div>
-
-      <div className="metric-reading">
-        <strong className="metric-value">{hasValue ? safeValue.toFixed(1) : '—'}</strong>
-        <span className="metric-unit">{hasValue ? '%' : ''}</span>
-      </div>
-
-      <div
-        className="metric-meter"
-        role="meter"
-        aria-label={label}
-        aria-valuemin="0"
-        aria-valuemax="100"
-        aria-valuenow={hasValue ? safeValue : undefined}
-        aria-valuetext={hasValue ? `${safeValue.toFixed(1)} percent` : 'No data'}
-      >
-        <span className="metric-meter-value" style={{ width: `${safeValue}%` }} />
-      </div>
+    <article className={`resource-panel ${className}`}>
+      <header className="resource-panel-heading">
+        <h3>{title}</h3>
+        <ResourceInfo label={title}>{tooltip}</ResourceInfo>
+      </header>
+      {children}
     </article>
   )
 }
@@ -100,70 +99,468 @@ function Trend({ history, accent }) {
   )
 }
 
-function ContainerTable({ containers }) {
-  return (
-    <div className="container-table-wrap">
-      <table className="container-table" aria-label="Docker containers">
-        <thead>
-          <tr>
-            <th scope="col">Container</th>
-            <th scope="col">Image</th>
-            <th scope="col">Status</th>
-            <th scope="col">Health</th>
-            <th scope="col" title="CPU usage from the latest Docker stats sample">CPU</th>
-            <th scope="col" title="Memory currently used; no container limit is reported">Memory</th>
-          </tr>
-        </thead>
-        <tbody>
-          {containers.map((container) => {
-            const status = container.status || 'unknown'
-            const health = container.health_status
-            const statusTone = health === 'unhealthy' || status === 'dead'
-              ? 'critical'
-              : status === 'running'
-                ? health === 'starting' ? 'warning' : 'healthy'
-                : 'stopped'
-            const healthTone = health === 'healthy'
-              ? 'healthy'
-              : health === 'unhealthy'
-                ? 'critical'
-                : health === 'starting'
-                  ? 'warning'
-                  : 'muted'
+function formatTimestamp(value) {
+  if (!value || value.startsWith('0001-01-01')) return 'Unavailable'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? 'Unavailable' : date.toLocaleString()
+}
 
-            return (
-              <tr key={container.id}>
-                <td data-label="Container">
-                  <div className="container-name">
-                    <strong>{container.name}</strong>
-                    <code>{container.id}</code>
+function formatUptime(startedAt) {
+  if (!startedAt || startedAt.startsWith('0001-01-01')) return 'Unavailable'
+  const started = Date.parse(startedAt)
+  if (!Number.isFinite(started)) return 'Unavailable'
+  return formatDuration(Math.max(0, (Date.now() - started) / 1000)) || 'Unavailable'
+}
+
+function formatHealthCheckValue(nanoseconds) {
+  if (!Number.isFinite(nanoseconds)) return 'Unavailable'
+  return `${(nanoseconds / 1e9).toFixed(2)} s`
+}
+
+function DetailIcon({ name }) {
+  const iconContent = {
+    general: <><circle cx="12" cy="12" r="8" /><path d="M12 11v5m0-8h.01" /></>,
+    resources: <><path d="M5 19v-5m7 5V5m7 14v-9" /><path d="M3 19h18" /></>,
+    network: <><circle cx="6" cy="7" r="2" /><circle cx="18" cy="7" r="2" /><circle cx="12" cy="17" r="2" /><path d="m8 8 3 7m5-7-3 7M8 7h8" /></>,
+    health: <><path d="M3 12h4l2-5 4 10 2-5h6" /></>,
+    storage: <><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 1.7 16 1.7 16 0V5m-16 7c0 1.7 16 1.7 16 0" /></>,
+  }[name]
+
+  return (
+    <svg className="container-detail-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      {iconContent}
+    </svg>
+  )
+}
+
+function DetailGroup({ title, icon, children }) {
+  return (
+    <section className="container-detail-group">
+      <h3><DetailIcon name={icon} />{title}</h3>
+      {children}
+    </section>
+  )
+}
+
+function DetailField({ label, value, onCopy }) {
+  const displayValue = value === null || value === undefined || value === ''
+    ? 'Unavailable'
+    : String(value)
+  return (
+    <div className="container-detail-field">
+      <dt>{label}</dt>
+      <dd>
+        <span>{displayValue}</span>
+        {onCopy && displayValue !== 'Unavailable' && (
+          <button type="button" className="copy-button" onClick={onCopy}>
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="5" y="5" width="9" height="9" rx="1" />
+              <path d="M11 5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h2" />
+            </svg>
+            Copy
+          </button>
+        )}
+      </dd>
+    </div>
+  )
+}
+
+function ContainerCard({ container }) {
+  const [expanded, setExpanded] = useState(false)
+  const [details, setDetails] = useState(null)
+  const [loadingDetails, setLoadingDetails] = useState(false)
+  const [detailsError, setDetailsError] = useState(null)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [copyMessage, setCopyMessage] = useState('')
+  const containerId = container.full_id || container.id
+
+  useEffect(() => {
+    if (!expanded || details) return undefined
+    const controller = new AbortController()
+    const requestTimer = window.setTimeout(() => {
+      setLoadingDetails(true)
+      setDetailsError(null)
+
+      fetch(`${API_BASE_URL}/containers/${encodeURIComponent(containerId)}/details`, {
+        signal: controller.signal,
+      })
+        .then(async (response) => {
+          if (!response.ok) {
+            let message = `Unable to load details (${response.status})`
+            try {
+              const body = await response.json()
+              if (body.detail) message = body.detail
+            } catch {
+              // The status text above remains useful when the response has no JSON body.
+            }
+            throw new Error(message)
+          }
+          return response.json()
+        })
+        .then((data) => {
+          if (!controller.signal.aborted) setDetails(data)
+        })
+        .catch((error) => {
+          if (error.name !== 'AbortError' && !controller.signal.aborted) {
+            setDetailsError(error.message || 'Unable to load container details')
+          }
+        })
+        .finally(() => {
+          setLoadingDetails(false)
+        })
+    }, 0)
+
+    return () => {
+      window.clearTimeout(requestTimer)
+      controller.abort()
+    }
+  }, [containerId, details, expanded, reloadKey])
+
+  async function copyValue(value, label) {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard access unavailable')
+      await navigator.clipboard.writeText(value)
+      setCopyMessage(`${label} copied`)
+    } catch {
+      setCopyMessage(`Could not copy ${label.toLowerCase()}`)
+    }
+  }
+
+  const status = container.status || 'unknown'
+  const health = container.health_status
+  const statusTone = health === 'unhealthy' || status === 'dead'
+    ? 'critical'
+    : status === 'running'
+      ? health === 'starting' ? 'warning' : 'healthy'
+      : 'stopped'
+  const healthTone = health === 'healthy'
+    ? 'healthy'
+    : health === 'unhealthy'
+      ? 'critical'
+      : health === 'starting'
+        ? 'warning'
+        : 'muted'
+  const memoryLimitLabel = container.memory_limit_configured === false
+    ? 'No limit configured'
+    : container.memory_limit_configured === true
+      ? formatDetailBytes(container.memory_limit_bytes)
+      : 'Unavailable'
+  const memoryPercent = Number.isFinite(container.memory_usage_bytes)
+    && container.memory_limit_configured === true
+    && Number.isFinite(container.memory_limit_bytes)
+    && container.memory_limit_bytes > 0
+    ? `${((container.memory_usage_bytes / container.memory_limit_bytes) * 100).toFixed(1)}%`
+    : container.memory_limit_configured === false ? 'Not applicable' : 'Unavailable'
+  const detail = details || {}
+  const resourceUsage = detail.resource_usage || {}
+  const network = detail.network || {}
+  const healthCheck = detail.health_check || {}
+
+  return (
+    <article className={`container-card container-card--${statusTone}`}>
+      <button
+        className="container-card-summary"
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={`container-details-${container.id}`}
+        onClick={() => setExpanded((previous) => !previous)}
+      >
+        <span className="container-summary-name">
+          <strong>{container.name || 'Unnamed container'}</strong>
+          <code>{container.id}</code>
+        </span>
+        <span className={`state-value state-value--${statusTone} container-summary-status`}>
+          <i aria-hidden="true" />
+          {status}
+        </span>
+        <span className={`health-value health-value--${healthTone} container-summary-health`}>
+          {health || 'No health check'}
+        </span>
+        <span className="container-summary-metric">
+          <small>CPU</small>
+          <strong>{Number.isFinite(container.cpu_percent) ? `${container.cpu_percent.toFixed(1)}%` : 'Unavailable'}</strong>
+        </span>
+        <span className="container-summary-metric">
+          <small>Memory / limit</small>
+          <strong>{formatDetailBytes(container.memory_usage_bytes)} / {memoryLimitLabel}</strong>
+          <small>{memoryPercent}</small>
+        </span>
+        <span className="container-summary-metric">
+          <small>Uptime</small>
+          <strong>{status === 'running' ? formatUptime(container.started_at) : '—'}</strong>
+        </span>
+        <span className="container-summary-metric">
+          <small>Restarts</small>
+          <strong>{Number.isFinite(container.restart_count) ? container.restart_count : 'Unavailable'}</strong>
+        </span>
+        <span className={`container-chevron${expanded ? ' container-chevron--open' : ''}`} aria-hidden="true" />
+      </button>
+
+      {expanded && (
+        <div className="container-card-details" id={`container-details-${container.id}`}>
+          {loadingDetails && <p className="container-detail-message" role="status">Loading container details…</p>}
+          {detailsError && (
+            <div className="container-detail-error" role="alert">
+              <span>{detailsError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setDetailsError(null)
+                  setLoadingDetails(false)
+                  setReloadKey((key) => key + 1)
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {details && (
+            <>
+              <div className="container-detail-grid">
+                <DetailGroup title="General information" icon="general">
+                  <dl>
+                    <DetailField
+                      label="Full container ID"
+                      value={detail.container_id}
+                      onCopy={() => copyValue(detail.container_id, 'Container ID')}
+                    />
+                    <DetailField label="Docker image" value={detail.image} />
+                    <DetailField label="Image tag" value={detail.image_tag || 'Not specified'} />
+                    <DetailField label="Image digest" value={detail.image_digest} />
+                    <DetailField label="Created" value={formatTimestamp(detail.created_at)} />
+                    <DetailField label="Started at" value={formatTimestamp(container.started_at || detail.started_at)} />
+                    <DetailField label="Finished at" value={formatTimestamp(container.finished_at || detail.finished_at)} />
+                    <DetailField label="Current status" value={status} />
+                    <DetailField
+                      label="Exit code"
+                      value={status === 'exited' || status === 'dead' ? container.exit_code : 'Unavailable'}
+                    />
+                  </dl>
+                </DetailGroup>
+
+                <DetailGroup title="Resource usage" icon="resources">
+                  <dl>
+                    <DetailField
+                      label="CPU"
+                      value={Number.isFinite(container.cpu_percent) ? `${container.cpu_percent.toFixed(1)}%` : 'Unavailable'}
+                    />
+                    <DetailField label="Memory used" value={formatDetailBytes(container.memory_usage_bytes)} />
+                    <DetailField label="Memory limit" value={memoryLimitLabel} />
+                    <DetailField label="Memory usage" value={memoryPercent} />
+                    <DetailField label="Network received total" value={formatDetailBytes(container.network_received_bytes)} />
+                    <DetailField label="Network transmitted total" value={formatDetailBytes(container.network_transmitted_bytes)} />
+                    <DetailField label="Restart count" value={container.restart_count} />
+                    <DetailField label="Writable layer size" value={formatDetailBytes(resourceUsage.writable_layer_size_bytes)} />
+                  </dl>
+                </DetailGroup>
+
+                <DetailGroup title="Network" icon="network">
+                  <dl>
+                    <DetailField label="Container IP" value={network.ip_address || 'Unavailable'} />
+                    <DetailField label="Network mode" value={network.mode} />
+                    <DetailField
+                      label="Connected networks"
+                      value={network.networks?.length
+                        ? network.networks.map((item) => `${item.name}${item.ip_address ? ` (${item.ip_address})` : ''}`).join(', ')
+                        : 'Not configured'}
+                    />
+                    <DetailField
+                      label="Published ports"
+                      value={network.published_ports?.length
+                        ? network.published_ports.map((port) => (
+                          `${port.host_ip || '*'}:${port.host_port || 'Unavailable'} → ${port.container_port}`
+                        )).join(', ')
+                        : 'Not configured'}
+                    />
+                  </dl>
+                </DetailGroup>
+
+                <DetailGroup title="Health and events" icon="health">
+                  <dl>
+                    <DetailField
+                      label="Health status"
+                      value={health || (healthCheck.configured ? 'Unavailable' : 'Not configured')}
+                    />
+                    <DetailField
+                      label="Health check"
+                      value={healthCheck.configured ? 'Configured' : 'Not configured'}
+                    />
+                    <DetailField
+                      label="Check interval"
+                      value={healthCheck.configured ? formatHealthCheckValue(healthCheck.interval_ns) : 'Not configured'}
+                    />
+                    <DetailField
+                      label="Check timeout"
+                      value={healthCheck.configured ? formatHealthCheckValue(healthCheck.timeout_ns) : 'Not configured'}
+                    />
+                    <DetailField
+                      label="Start period"
+                      value={healthCheck.configured ? formatHealthCheckValue(healthCheck.start_period_ns) : 'Not configured'}
+                    />
+                    <DetailField label="Check retries" value={healthCheck.configured ? healthCheck.retries : 'Not configured'} />
+                    <DetailField label="Error message" value={container.error_message || 'None reported'} />
+                  </dl>
+                  {healthCheck.configured && healthCheck.recent_checks?.length > 0 && (
+                    <div className="container-events">
+                      <h4>Recent health checks</h4>
+                      <ul>
+                        {healthCheck.recent_checks.map((check, index) => (
+                          <li key={`${check.started_at}-${index}`}>
+                            <strong>Exit {check.exit_code ?? 'Unavailable'}</strong>
+                            <time>{formatTimestamp(check.completed_at || check.started_at)}</time>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="container-events">
+                    <h4>Recorded lifecycle events</h4>
+                    {!detail.events_available ? (
+                      <p>Unavailable</p>
+                    ) : detail.events?.length ? (
+                      <ul>
+                        {detail.events.map((event, index) => (
+                          <li key={`${event.timestamp}-${event.event_type}-${index}`}>
+                            <strong>{event.event_type || 'Unknown event'}</strong>
+                            <time>{formatTimestamp(event.timestamp ? new Date(event.timestamp * 1000).toISOString() : null)}</time>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p>
+                        No events recorded in the last 24 hours.
+                        {detail.event_collection_started_at
+                          ? ` Collection began ${formatTimestamp(new Date(detail.event_collection_started_at * 1000).toISOString())}.`
+                          : ' Event history may be incomplete.'}
+                      </p>
+                    )}
                   </div>
-                </td>
-                <td data-label="Image">
-                  <code className="container-image" title={container.image}>{container.image}</code>
-                </td>
-                <td data-label="Status">
-                  <span className={`state-value state-value--${statusTone}`}>
-                    <i aria-hidden="true" />
-                    {status}
-                  </span>
-                </td>
-                <td data-label="Health">
-                  <span className={`health-value health-value--${healthTone}`}>
-                    {health || 'No check'}
-                  </span>
-                </td>
-                <td data-label="CPU" className="technical-value">
-                  {container.cpu_percent == null ? '—' : `${container.cpu_percent.toFixed(1)}%`}
-                </td>
-                <td data-label="Memory" className="technical-value">
-                  {formatMemory(container.memory_usage_bytes)}
-                </td>
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
+                </DetailGroup>
+
+                <DetailGroup title="Storage" icon="storage">
+                  {detail.mounts?.length ? (
+                    <div className="container-mount-list">
+                      {detail.mounts.map((mount, index) => (
+                        <dl className="container-mount" key={`${mount.destination}-${index}`}>
+                          <DetailField label="Type" value={mount.type} />
+                          <DetailField
+                            label="Host source"
+                            value={mount.source}
+                            onCopy={mount.source ? () => copyValue(mount.source, 'Host path') : null}
+                          />
+                          <DetailField
+                            label="Container path"
+                            value={mount.destination}
+                            onCopy={mount.destination ? () => copyValue(mount.destination, 'Container path') : null}
+                          />
+                          <DetailField
+                            label="Access"
+                            value={mount.read_write === true ? 'Read/write' : mount.read_write === false ? 'Read-only' : 'Unavailable'}
+                          />
+                          <DetailField label="Mode" value={mount.mode} />
+                        </dl>
+                      ))}
+                    </div>
+                  ) : <p className="container-detail-message">No mounts reported.</p>}
+                </DetailGroup>
+              </div>
+              {copyMessage && <p className="copy-feedback" role="status">{copyMessage}</p>}
+            </>
+          )}
+        </div>
+      )}
+    </article>
+  )
+}
+
+function ContainerList({ containers }) {
+  return (
+    <div className="container-list" role="list" aria-label="Docker containers">
+      {containers.map((container) => (
+        <div role="listitem" key={container.id}>
+          <ContainerCard container={container} />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function DiskList({ disks }) {
+  if (!disks?.length) {
+    return <p className="resource-empty">No disk or partition data available.</p>
+  }
+
+  return (
+    <div className="disk-list">
+      {disks.map((disk, index) => {
+        const usage = disk.usage_percent !== null
+          && disk.usage_percent !== undefined
+          && Number.isFinite(Number(disk.usage_percent))
+          ? Math.min(100, Math.max(0, Number(disk.usage_percent)))
+          : null
+        const key = `${disk.device || disk.mountpoint || 'disk'}-${index}`
+        return (
+          <div className="disk-entry" key={key}>
+            <div className="disk-entry-heading">
+              <strong>{disk.drive_name || disk.device || 'Unknown device'}</strong>
+              <span>{disk.model || 'Model not reported'}</span>
+            </div>
+            <div className="disk-entry-meta">
+              <code>{disk.mountpoint || 'Not mounted'}</code>
+              <span>{disk.filesystem || 'Filesystem unavailable'}</span>
+            </div>
+            <div className="disk-capacity">
+              <span>{formatBytes(disk.used_bytes)} used</span>
+              <span>{usage === null ? '—' : `${usage.toFixed(1)}%`}</span>
+            </div>
+            <div
+              className="resource-meter disk-meter"
+              role="meter"
+              aria-label={`${disk.mountpoint || disk.device || 'Disk'} usage`}
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow={usage === null ? undefined : usage}
+              aria-valuetext={usage === null ? 'Unavailable' : `${usage.toFixed(1)} percent`}
+            >
+              <span style={{ width: `${usage || 0}%` }} />
+            </div>
+            <div className="disk-entry-meta">
+              <span>Total {formatBytes(disk.total_bytes)}</span>
+              <span>Available {formatBytes(disk.available_bytes)}</span>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function NetworkInterfaces({ network }) {
+  if (!network?.interfaces?.length) {
+    return <p className="resource-empty">No network interfaces detected.</p>
+  }
+
+  return (
+    <div className="network-list">
+      {network.interfaces.map((networkInterface) => (
+        <div className="network-entry" key={networkInterface.name}>
+          <div className="network-entry-heading">
+            <strong>{networkInterface.name}</strong>
+            <span className={`interface-state interface-state--${networkInterface.status}`}>
+              {networkInterface.status}
+            </span>
+          </div>
+          <div className="network-speeds">
+            <span><b>↓</b> {formatRate(networkInterface.download_bytes_per_second)}</span>
+            <span><b>↑</b> {formatRate(networkInterface.upload_bytes_per_second)}</span>
+          </div>
+          <p className="network-address">
+            {networkInterface.ip_addresses?.length
+              ? networkInterface.ip_addresses.join(' · ')
+              : 'No IP address reported'}
+          </p>
+        </div>
+      ))}
     </div>
   )
 }
@@ -175,8 +572,15 @@ function AiPanel() {
   const [analysisError, setAnalysisError] = useState('')
   const [question, setQuestion] = useState('')
   const [chatLoading, setChatLoading] = useState(false)
+  const [chatStarted, setChatStarted] = useState(false)
   const [chatError, setChatError] = useState('')
   const [messages, setMessages] = useState([])
+  const chatMessagesRef = useRef(null)
+
+  useEffect(() => {
+    const chatMessages = chatMessagesRef.current
+    if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight
+  }, [messages, chatLoading])
 
   useEffect(() => {
     let active = true
@@ -254,22 +658,49 @@ function AiPanel() {
 
     setQuestion('')
     setChatError('')
-    setMessages((current) => [...current, { role: 'user', text: message }])
+    setMessages((current) => [
+      ...current,
+      { role: 'user', text: message },
+      { role: 'assistant', text: '', streaming: true },
+    ])
     setChatLoading(true)
+    setChatStarted(false)
     try {
-      const answer = await requestJson('/ai/chat', {
+      const completion = await streamNdjsonResponse(`${API_BASE_URL}/ai/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message, hours: 24 }),
+      }, (token) => {
+        setChatStarted(true)
+        setMessages((current) => current.map((item, index) => (
+          index === current.length - 1
+            ? { ...item, text: item.text + token }
+            : item
+        )))
       })
-      setMessages((current) => [...current, {
-        role: 'assistant',
-        text: answer.response,
-      }])
+      setMessages((current) => current.map((item, index) => (
+        index === current.length - 1
+          ? {
+            ...item,
+            streaming: false,
+            elapsedSeconds: completion.elapsed_seconds,
+          }
+          : item
+      )))
     } catch (error) {
+      setMessages((current) => {
+        const lastMessage = current[current.length - 1]
+        if (lastMessage?.role !== 'assistant') return current
+        if (!lastMessage.text) return current.slice(0, -1)
+        return [
+          ...current.slice(0, -1),
+          { ...lastMessage, streaming: false },
+        ]
+      })
       setChatError(error.message || 'Unable to get an AI response')
     } finally {
       setChatLoading(false)
+      setChatStarted(false)
     }
   }
 
@@ -351,7 +782,7 @@ function AiPanel() {
               <h3>AI chat</h3>
             </div>
           </div>
-          <div className="chat-messages" aria-live="polite">
+          <div className="chat-messages" aria-live="polite" ref={chatMessagesRef}>
             {messages.length === 0 && (
               <p className="ai-empty">
                 Ask about CPU, memory, disk trends, server health, or Docker containers.
@@ -360,13 +791,18 @@ function AiPanel() {
             {messages.map((message, index) => (
               <div className={`chat-message chat-message--${message.role}`} key={index}>
                 <span>{message.role === 'user' ? 'You' : 'ServerWatch AI'}</span>
-                <p>{message.text}</p>
+                <p>{message.text || (message.streaming ? ' ' : '')}</p>
+                {message.elapsedSeconds != null && (
+                  <small className="chat-elapsed">
+                    Completed in {formatElapsed(message.elapsedSeconds)}
+                  </small>
+                )}
               </div>
             ))}
             {chatLoading && (
               <p className="chat-pending" role="status">
                 <span className="loading-indicator" aria-hidden="true" />
-                Waiting for the local model…
+                {chatStarted ? 'Streaming response…' : 'Waiting for Ollama…'}
               </p>
             )}
           </div>
@@ -401,8 +837,13 @@ function App() {
   const [connected, setConnected] = useState(false)
   const [lastUpdated, setLastUpdated] = useState(null)
   const [history, setHistory] = useState({ cpu: [], ram: [], disk: [] })
+  const [hardware, setHardware] = useState(null)
+  const [hardwareError, setHardwareError] = useState('')
+  const [network, setNetwork] = useState(null)
+  const [networkError, setNetworkError] = useState('')
   const [containers, setContainers] = useState(null)
   const [containersError, setContainersError] = useState('')
+  const [activeTab, setActiveTab] = useState('dashboard')
 
   useEffect(() => {
     const fetchMetrics = () => {
@@ -424,6 +865,64 @@ function App() {
     fetchMetrics()
     const interval = setInterval(fetchMetrics, 2000)
     return () => clearInterval(interval)
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    const fetchHardware = () => {
+      fetch(`${API_BASE_URL}/hardware`)
+        .then(async (response) => {
+          if (!response.ok) {
+            const body = await response.json().catch(() => ({}))
+            throw new Error(body.detail || 'Unable to load hardware information')
+          }
+          return response.json()
+        })
+        .then((data) => {
+          if (!active) return
+          setHardware(data)
+          setHardwareError('')
+        })
+        .catch((error) => {
+          if (active) setHardwareError(error.message || 'Unable to load hardware information')
+        })
+    }
+
+    fetchHardware()
+    const interval = setInterval(fetchHardware, 30000)
+    return () => {
+      active = false
+      clearInterval(interval)
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    const fetchNetwork = () => {
+      fetch(`${API_BASE_URL}/network`)
+        .then(async (response) => {
+          if (!response.ok) {
+            const body = await response.json().catch(() => ({}))
+            throw new Error(body.detail || 'Unable to load network information')
+          }
+          return response.json()
+        })
+        .then((data) => {
+          if (!active) return
+          setNetwork(data)
+          setNetworkError('')
+        })
+        .catch((error) => {
+          if (active) setNetworkError(error.message || 'Unable to load network information')
+        })
+    }
+
+    fetchNetwork()
+    const interval = setInterval(fetchNetwork, 2000)
+    return () => {
+      active = false
+      clearInterval(interval)
+    }
   }, [])
 
   useEffect(() => {
@@ -453,11 +952,20 @@ function App() {
   const uptime = metrics ? formatDuration(metrics.uptime_seconds) : null
   const updatedTime = lastUpdated
     ? lastUpdated.toLocaleTimeString(['en-GB'], {
-	hour: '2-digit',
+      hour: '2-digit',
       minute: '2-digit',
       second: '2-digit',
     })
     : 'Waiting for data'
+
+  const cpu = hardware?.cpu
+  const ram = hardware?.ram
+  const resourceValue = (value) => (
+    value !== null && value !== undefined && value !== ''
+    && Number.isFinite(Number(value))
+      ? Number(value)
+      : null
+  )
 
   return (
     <main className="dashboard">
@@ -486,111 +994,205 @@ function App() {
         </div>
       </header>
 
-      {metrics ? (
-        <section className="metrics-section" aria-label="System metrics">
-          <div className="section-heading">
+      <nav className="main-tabs" role="tablist" aria-label="ServerWatch sections">
+        {[
+          ['dashboard', 'Dashboard'],
+          ['ai', 'AI Agent'],
+        ].map(([tab, label]) => (
+          <button
+            key={tab}
+            id={`tab-${tab}`}
+            className={`main-tab ${activeTab === tab ? 'is-active' : ''}`}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab}
+            aria-controls={`panel-${tab}`}
+            onClick={() => setActiveTab(tab)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <section
+        id="panel-dashboard"
+        className="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-dashboard"
+        hidden={activeTab !== 'dashboard'}
+      >
+        {metrics ? (
+          <section className="metrics-section" aria-label="System resources">
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">Host telemetry</p>
+                <h2>System resources</h2>
+              </div>
+              <span className="section-note">Live · metrics 2 sec · hardware 30 sec</span>
+            </div>
+
+            {hardwareError && <p className="resource-error" role="status">{hardwareError}</p>}
+            <div className="resources-grid">
+              <ResourcePanel
+                title="CPU"
+                className="cpu-resource"
+                tooltip={(
+                  <span>
+                    Processor utilization is current activity, not total CPU capacity. CPU model,
+                    core counts, frequency, and temperature are shown only when detected.
+                  </span>
+                )}
+              >
+                <div className="resource-primary">
+                  <strong>{resourceValue(metrics.cpu_percent) === null
+                    ? '—'
+                    : `${Number(metrics.cpu_percent).toFixed(1)}%`}</strong>
+                  <span>Current usage</span>
+                </div>
+                <div className="resource-meter" role="meter" aria-label="CPU usage"
+                  aria-valuemin="0" aria-valuemax="100"
+                  aria-valuenow={resourceValue(metrics.cpu_percent) ?? undefined}>
+                  <span style={{
+                    width: `${Math.min(100, Math.max(0, resourceValue(metrics.cpu_percent) || 0))}%`,
+                  }} />
+                </div>
+                <dl className="resource-details">
+                  <dt>Model</dt><dd>{cpu?.model || 'Not reported'}</dd>
+                  <dt>Cores / threads</dt>
+                  <dd>{cpu?.physical_cores ?? '—'} / {cpu?.logical_cores ?? '—'}</dd>
+                  <dt>Frequency</dt>
+                  <dd>{Number.isFinite(cpu?.frequency_mhz)
+                    ? `${cpu.frequency_mhz.toFixed(0)} MHz`
+                    : 'Not reported'}</dd>
+                  <dt>Temperature</dt>
+                  <dd>{Number.isFinite(cpu?.temperature_c)
+                    ? `${cpu.temperature_c.toFixed(1)} °C`
+                    : 'Unavailable'}</dd>
+                </dl>
+              </ResourcePanel>
+
+              <ResourcePanel
+                title="RAM"
+                className="ram-resource"
+                tooltip={(
+                  <span>
+                    Used, total, and available memory come from the host memory API. Memory type
+                    and speed are shown only when the operating system reports them.
+                  </span>
+                )}
+              >
+                <div className="resource-primary">
+                  <strong>{resourceValue(metrics.ram_percent) === null
+                    ? '—'
+                    : `${Number(metrics.ram_percent).toFixed(1)}%`}</strong>
+                  <span>Usage</span>
+                </div>
+                <div className="resource-meter" role="meter" aria-label="RAM usage"
+                  aria-valuemin="0" aria-valuemax="100"
+                  aria-valuenow={resourceValue(metrics.ram_percent) ?? undefined}>
+                  <span style={{
+                    width: `${Math.min(100, Math.max(0, resourceValue(metrics.ram_percent) || 0))}%`,
+                  }} />
+                </div>
+                <dl className="resource-details">
+                  <dt>Used</dt><dd>{formatMemory(ram?.used_bytes)}</dd>
+                  <dt>Total</dt><dd>{formatMemory(ram?.total_bytes)}</dd>
+                  <dt>Available</dt><dd>{formatMemory(ram?.available_bytes)}</dd>
+                  <dt>Type / speed</dt>
+                  <dd>{ram?.memory_type || 'Not reported'} · {
+                    ram?.memory_speed || 'Not reported'
+                  }</dd>
+                </dl>
+              </ResourcePanel>
+
+              <ResourcePanel
+                title="Disk"
+                className="disk-resource"
+                tooltip="Mounted filesystems and detected partitions. Capacity values are omitted where the OS cannot provide filesystem usage."
+              >
+                <DiskList disks={hardware?.disks} />
+              </ResourcePanel>
+
+              <ResourcePanel
+                title="Network"
+                className="network-resource"
+                tooltip="Interface rates are calculated from successive real byte counters. Rates are unavailable until a second sample is collected."
+              >
+                <div className="network-totals">
+                  <span>↓ {formatBytes(network?.total_bytes_downloaded)}</span>
+                  <span>↑ {formatBytes(network?.total_bytes_uploaded)}</span>
+                </div>
+                {networkError && <p className="resource-error" role="status">{networkError}</p>}
+                <NetworkInterfaces network={network} />
+              </ResourcePanel>
+            </div>
+
+            <section className="trend-panel" aria-label="Recent resource trend">
+              <div className="trend-heading">
+                <h2>Recent activity</h2>
+                <span>Samples from this session</span>
+              </div>
+              <div className="trend-grid">
+                <div className="trend-row">
+                  <span>CPU</span>
+                  <Trend history={history.cpu} accent="#c39b57" />
+                </div>
+                <div className="trend-row">
+                  <span>RAM</span>
+                  <Trend history={history.ram} accent="#9da6a5" />
+                </div>
+                <div className="trend-row">
+                  <span>Disk</span>
+                  <Trend history={history.disk} accent="#777f82" />
+                </div>
+              </div>
+            </section>
+          </section>
+        ) : (
+          <section className="metrics-loading" role="status">
+            <span className="loading-indicator" aria-hidden="true" />
             <div>
-              <p className="eyebrow">Host telemetry</p>
-              <h2>System resources</h2>
-            </div>
-            <span className="section-note">Live · 2 sec interval</span>
-          </div>
-
-          <div className="metrics-grid">
-            <Gauge
-              value={metrics.cpu_percent}
-              label="CPU"
-              detail="Current processor activity"
-              align="left"
-              info={(
-                <span>
-                  Current CPU utilization is <b>{Number(metrics.cpu_percent).toFixed(1)}%</b> of the
-                  reported capacity. This reflects current activity, not total processor capacity.
-                </span>
-              )}
-            />
-            <Gauge
-              value={metrics.ram_percent}
-              label="RAM"
-              detail="Memory in use"
-              align="center"
-              info={(
-                <span>
-                  The percentage of available RAM currently used by applications and operating
-                  system processes. This API reports the percentage, not used and total byte values.
-                </span>
-              )}
-            />
-            <Gauge
-              value={metrics.disk_percent}
-              label="Disk"
-              detail="Root filesystem · /"
-              align="right"
-              info={(
-                <span>
-                  Used storage as a percentage of the root filesystem (<code>/</code>). The API
-                  reports the percentage, not used and total byte values.
-                </span>
-              )}
-            />
-          </div>
-
-          <section className="trend-panel" aria-label="Recent resource trend">
-            <div className="trend-heading">
-              <h2>Recent activity</h2>
-              <span>Samples from this session</span>
-            </div>
-            <div className="trend-grid">
-              <div className="trend-row">
-                <span>CPU</span>
-                <Trend history={history.cpu} accent="#83b88d" />
-              </div>
-              <div className="trend-row">
-                <span>RAM</span>
-                <Trend history={history.ram} accent="#a1b99a" />
-              </div>
-              <div className="trend-row">
-                <span>Disk</span>
-                <Trend history={history.disk} accent="#c4a66a" />
-              </div>
+              <h2>Waiting for host metrics</h2>
+              <p>ServerWatch will update as soon as Home is reachable.</p>
             </div>
           </section>
-        </section>
-      ) : (
-        <section className="metrics-loading" role="status">
-          <span className="loading-indicator" aria-hidden="true" />
-          <div>
-            <h2>Waiting for host metrics</h2>
-            <p>ServerWatch will update as soon as Home is reachable.</p>
-          </div>
-        </section>
-      )}
-
-      <section className="containers-panel" aria-labelledby="containers-heading">
-        <div className="containers-header">
-          <div>
-            <p className="eyebrow">Docker runtime</p>
-            <h2 id="containers-heading">Containers</h2>
-          </div>
-          <span className="container-count">
-            {containers === null ? '—' : `${containers.length} total`}
-            <span> · refresh 5 sec</span>
-          </span>
-        </div>
-
-        {containersError && (
-          <p className="containers-error" role="alert">{containersError}</p>
         )}
-        {containers === null ? (
-          <p className="containers-message">Loading container inventory…</p>
-        ) : containers.length === 0 ? (
-          <p className="containers-message">No containers found.</p>
-        ) : (
-          <ContainerTable containers={containers} />
-        )}
+
+        <section className="containers-panel" aria-labelledby="containers-heading">
+          <div className="containers-header">
+            <div>
+              <p className="eyebrow">Docker runtime</p>
+              <h2 id="containers-heading">Containers</h2>
+            </div>
+            <span className="container-count">
+              {containers === null ? '—' : `${containers.length} total`}
+              <span> · refresh 5 sec</span>
+            </span>
+          </div>
+
+          {containersError && (
+            <p className="containers-error" role="alert">{containersError}</p>
+          )}
+          {containers === null ? (
+            <p className="containers-message">Loading container inventory…</p>
+          ) : containers.length === 0 ? (
+            <p className="containers-message">No containers found.</p>
+          ) : (
+            <ContainerList containers={containers} />
+          )}
+        </section>
       </section>
 
-      <AiPanel />
+      <section
+        id="panel-ai"
+        className="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-ai"
+        hidden={activeTab !== 'ai'}
+      >
+        <AiPanel />
+      </section>
+
     </main>
   )
 }
