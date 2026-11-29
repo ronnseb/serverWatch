@@ -1,11 +1,15 @@
 
+import json
+import logging
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent / "data" / "serverwatch.db"
+DB_PATH = Path("/mnt/mirror/serverwatch/data/serverwatch.db")
 METRICS_RETENTION_DAYS = 90
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -190,6 +194,49 @@ def init_db():
             )
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS docker_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_key TEXT NOT NULL UNIQUE,
+                timestamp INTEGER NOT NULL,
+                event_time_nanoseconds INTEGER,
+                event_type TEXT NOT NULL,
+                container_id TEXT,
+                container_name TEXT,
+                status TEXT,
+                exit_code INTEGER,
+                restart_count INTEGER,
+                oom_killed INTEGER,
+                started_at TEXT,
+                finished_at TEXT,
+                error_message TEXT,
+                actor_attributes_json TEXT
+            )
+        """)
+
+        docker_event_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(docker_events)")
+        }
+        for column_name, column_type in (
+            ("event_time_nanoseconds", "INTEGER"),
+            ("actor_attributes_json", "TEXT"),
+        ):
+            if column_name not in docker_event_columns:
+                conn.execute(
+                    f"ALTER TABLE docker_events ADD COLUMN {column_name} {column_type}"
+                )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS docker_event_collector_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                collection_started_at INTEGER NOT NULL,
+                last_success_at INTEGER,
+                last_error_at INTEGER,
+                last_error TEXT
+            )
+        """)
+
         # improves historical queries
         indexes = [
             ("idx_system_metrics_timestamp",
@@ -215,6 +262,9 @@ def init_db():
 
             ("idx_insights_created",
              "insights", "created_at"),
+
+            ("idx_docker_events_timestamp",
+             "docker_events", "timestamp"),
         ]
 
         for index_name, table_name, column_name in indexes:
@@ -450,6 +500,114 @@ def get_events(hours=24, limit=50):
         """, (cutoff, limit)).fetchall()
 
         return [dict(row) for row in rows]
+
+
+def insert_docker_event(event):
+    """Persist event-time Docker data without attributing later inspection state."""
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            INSERT OR IGNORE INTO docker_events (
+                event_key, timestamp, event_time_nanoseconds, event_type,
+                container_id, container_name, actor_attributes_json
+            )
+            VALUES (
+                :event_key, :timestamp, :event_time_nanoseconds, :event_type,
+                :container_id, :container_name, :actor_attributes_json
+            )
+        """, event)
+        return cursor.rowcount == 1
+
+
+def get_docker_events(hours=24, limit=50):
+    """Return recent Docker lifecycle events for AI context and API consumers."""
+    if not 1 <= hours <= METRICS_RETENTION_DAYS * 24:
+        raise ValueError("Hours must be between 1 and 2160.")
+
+    cutoff = int(time.time()) - hours * 3600
+
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT timestamp, event_time_nanoseconds, event_type,
+                   container_id, container_name, actor_attributes_json,
+                   status, exit_code, restart_count, oom_killed,
+                   started_at, finished_at, error_message
+            FROM docker_events
+            WHERE timestamp >= ?
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?
+        """, (cutoff, limit)).fetchall()
+
+        events = []
+        for row in rows:
+            event = dict(row)
+            attributes_json = event.pop("actor_attributes_json")
+            try:
+                event["event_attributes"] = json.loads(attributes_json or "{}")
+            except json.JSONDecodeError:
+                logger.exception(
+                    "Stored Docker event has invalid actor attributes JSON"
+                )
+                event["event_attributes"] = {}
+            legacy_inspection = {
+                key: event.pop(key)
+                for key in (
+                    "status",
+                    "exit_code",
+                    "restart_count",
+                    "oom_killed",
+                    "started_at",
+                    "finished_at",
+                    "error_message",
+                )
+            }
+            if any(value is not None for value in legacy_inspection.values()):
+                event["legacy_post_event_inspection"] = {
+                    "source": "post-event container inspection",
+                    "inspection_time": None,
+                    "state": legacy_inspection,
+                }
+            events.append(event)
+
+        return events
+
+
+def get_docker_event_collection_state():
+    """Initialize and return the persisted Docker event collection window."""
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT OR IGNORE INTO docker_event_collector_state (
+                id, collection_started_at
+            )
+            VALUES (1, ?)
+        """, (int(time.time()),))
+        row = conn.execute("""
+            SELECT collection_started_at, last_success_at, last_error_at,
+                   last_error
+            FROM docker_event_collector_state
+            WHERE id = 1
+        """).fetchone()
+        return dict(row)
+
+
+def record_docker_event_poll_success(successful_until):
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE docker_event_collector_state
+            SET last_success_at = ?, last_error_at = NULL, last_error = NULL
+            WHERE id = 1
+        """, (successful_until,))
+
+
+def record_docker_event_poll_failure(error, failed_at=None):
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE docker_event_collector_state
+            SET last_error_at = ?, last_error = ?
+            WHERE id = 1
+        """, (
+            failed_at if failed_at is not None else int(time.time()),
+            str(error)[:1000],
+        ))
 
 
 def get_insights(limit=20):

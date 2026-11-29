@@ -1,6 +1,8 @@
 import asyncio
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -11,6 +13,7 @@ from pydantic import ValidationError
 
 import ai_service
 import database
+import docker_event_collector
 import main
 
 
@@ -70,6 +73,163 @@ class OllamaServiceTests(unittest.TestCase):
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["model"], "qwen2.5:3b")
         self.assertEqual(payload["options"]["num_ctx"], 4096)
+        self.assertEqual(payload["keep_alive"], "10m")
+
+    def test_analysis_retries_invalid_json_schema_once(self):
+        with patch.object(
+            ai_service,
+            "_generate",
+            new=AsyncMock(side_effect=[
+                '{"title":"Incomplete"}',
+                '{"title":"Stable","explanation":"Observed data is stable.",'
+                '"recommendation":"Continue monitoring.","severity":"info"}',
+            ]),
+        ) as generate:
+            response = asyncio.run(ai_service.generate_analysis({"cpu_percent": 20}))
+
+        parsed = json.loads(response)
+        self.assertEqual(parsed["severity"], "info")
+        self.assertEqual(generate.await_count, 2)
+
+    def test_analysis_rejects_invalid_severity_after_one_retry(self):
+        with patch.object(
+            ai_service,
+            "_generate",
+            new=AsyncMock(return_value=(
+                '{"title":"Stable","explanation":"Observed data is stable.",'
+                '"recommendation":"Continue monitoring.","severity":"urgent"}'
+            )),
+        ) as generate:
+            with self.assertRaises(ai_service.OllamaResponseError):
+                asyncio.run(ai_service.generate_analysis({"cpu_percent": 20}))
+
+        self.assertEqual(generate.await_count, 2)
+
+
+class DockerEventCollectorTests(unittest.TestCase):
+    def test_event_record_uses_event_time_and_actor_attributes_only(self):
+        result = docker_event_collector._event_record({
+            "time": 1735689660,
+            "timeNano": 1735689660000000123,
+            "Type": "container",
+            "Action": "die",
+            "Actor": {
+                "ID": "container-id",
+                "Attributes": {
+                    "name": "worker",
+                    "exitCode": "137",
+                },
+            },
+        })
+
+        self.assertEqual(result["timestamp"], 1735689660)
+        self.assertEqual(result["event_time_nanoseconds"], 1735689660000000123)
+        self.assertEqual(result["event_type"], "die")
+        self.assertEqual(result["container_name"], "worker")
+        self.assertEqual(json.loads(result["actor_attributes_json"])["exitCode"], "137")
+        self.assertNotIn("exit_code", result)
+        self.assertNotIn("status", result)
+        self.assertNotIn("restart_count", result)
+
+    def test_collection_does_not_inspect_container_per_event(self):
+        event = {
+            "Type": "container",
+            "Action": "start",
+            "time": 100,
+            "timeNano": 100000000123,
+            "Actor": {"ID": "worker", "Attributes": {"name": "worker"}},
+        }
+
+        class FakeClient:
+            def __init__(self):
+                self.closed = False
+
+            def events(self, **kwargs):
+                self.poll_window = kwargs
+                return iter([event])
+
+            def close(self):
+                self.closed = True
+
+        client = FakeClient()
+        with (
+            patch.object(docker_event_collector.docker, "from_env", return_value=client),
+            patch.object(docker_event_collector, "insert_docker_event", return_value=True) as save,
+        ):
+            count = docker_event_collector._collect_events(90, 110)
+
+        self.assertEqual(count, 1)
+        self.assertEqual(client.poll_window, {"since": 90, "until": 110, "decode": True})
+        self.assertTrue(client.closed)
+        self.assertEqual(save.call_args.args[0]["event_type"], "start")
+
+    def test_poller_retries_failed_window_and_replays_overlap(self):
+        async def run_collector():
+            with (
+                patch.object(
+                    docker_event_collector,
+                    "get_docker_event_collection_state",
+                    return_value={
+                        "collection_started_at": 100,
+                        "last_success_at": 200,
+                        "last_error_at": None,
+                        "last_error": None,
+                    },
+                ),
+                patch.object(
+                    docker_event_collector,
+                    "_run_poll_in_thread",
+                    new=AsyncMock(side_effect=[
+                        RuntimeError("daemon unavailable"),
+                        1,
+                        asyncio.CancelledError(),
+                    ]),
+                ) as poll,
+                patch.object(
+                    docker_event_collector,
+                    "record_docker_event_poll_failure",
+                ) as record_failure,
+                patch.object(
+                    docker_event_collector,
+                    "record_docker_event_poll_success",
+                ) as record_success,
+                patch.object(
+                    docker_event_collector.asyncio,
+                    "sleep",
+                    new=AsyncMock(side_effect=[None, None]),
+                ),
+                patch.object(docker_event_collector.time, "time", return_value=300),
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await docker_event_collector.docker_event_collector()
+
+            self.assertEqual(poll.call_args_list[0].args, (195, 300))
+            self.assertEqual(poll.call_args_list[1].args, (195, 300))
+            self.assertEqual(poll.call_args_list[2].args, (295, 300))
+            record_failure.assert_called_once()
+            record_success.assert_called_once_with(300)
+
+        asyncio.run(run_collector())
+
+    def test_cancellation_waits_for_active_poll_thread(self):
+        async def run():
+            started = threading.Event()
+
+            def poll(_since, _until, control):
+                started.set()
+                control.wait_for_shutdown()
+                return 0
+
+            with patch.object(docker_event_collector, "_collect_events", new=poll):
+                task = asyncio.create_task(
+                    docker_event_collector._run_poll_in_thread(100, 101)
+                )
+                await asyncio.to_thread(started.wait)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(run())
 
 
 class AIEndpointTests(unittest.TestCase):
@@ -111,6 +271,57 @@ class AIEndpointTests(unittest.TestCase):
         self.assertEqual(save_insight.call_args.kwargs["evidence_json"], json.dumps(
             self.context, separators=(",", ":")
         ))
+
+    def test_ai_context_includes_docker_lifecycle_events_without_stats(self):
+        docker_event = {
+            "event_type": "die",
+            "container_name": "worker",
+            "status": "exited",
+            "exit_code": 137,
+            "restart_count": 3,
+            "oom_killed": 1,
+        }
+        with (
+            patch.object(main, "collect_metrics", return_value={"cpu_percent": 20}),
+            patch.object(main, "get_history", return_value=[]),
+            patch.object(
+                main,
+                "get_containers",
+                return_value=[{
+                    "name": "worker",
+                    "id": "worker-id",
+                    "status": "running",
+                    "restart_count": 2,
+                }],
+            ) as containers,
+            patch.object(main, "get_container_history", return_value=[]),
+            patch.object(
+                main,
+                "get_docker_event_collection_state",
+                return_value={
+                    "collection_started_at": 100,
+                    "last_success_at": 200,
+                    "last_error_at": None,
+                    "last_error": None,
+                },
+            ),
+            patch.object(main, "get_docker_events", return_value=[docker_event]),
+            patch.object(main, "get_events", return_value=[]),
+        ):
+            context = main._get_ai_context(24)
+
+        self.assertEqual(context["docker"]["lifecycle_events"], [docker_event])
+        self.assertEqual(
+            context["docker"]["current"][0]["current_state"]["status"],
+            "running",
+        )
+        self.assertNotIn("status", context["docker"]["current"][0])
+        self.assertEqual(context["docker"]["event_collection"]["collection_started_at"], 100)
+        self.assertIn(
+            "do not prove",
+            context["data_availability"]["docker_lifecycle_events"],
+        )
+        containers.assert_called_once_with(include_stats=False)
 
     def test_chat_supplies_explicit_missing_history_to_model(self):
         with (
@@ -198,6 +409,90 @@ class InsightDatabaseTests(unittest.TestCase):
         self.assertEqual(rows[0]["id"], insight_id)
         self.assertEqual(rows[0]["model_name"], "qwen2.5:3b")
         self.assertEqual(rows[0]["evidence_json"], '{"disk_percent": 50}')
+
+    def test_docker_event_is_saved_without_changing_existing_tables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(database, "DB_PATH", Path(directory) / "serverwatch.db"):
+                database.init_db()
+                database.insert_docker_event({
+                    "event_key": "1735689660000000000:container-id:die",
+                    "timestamp": int(time.time()),
+                    "event_time_nanoseconds": 1735689660000000000,
+                    "event_type": "die",
+                    "container_id": "container-id",
+                    "container_name": "worker",
+                    "actor_attributes_json": '{"name":"worker"}',
+                })
+                duplicate_inserted = database.insert_docker_event({
+                    "event_key": "1735689660000000000:container-id:die",
+                    "timestamp": int(time.time()),
+                    "event_time_nanoseconds": 1735689660000000000,
+                    "event_type": "die",
+                    "container_id": "container-id",
+                    "container_name": "worker",
+                    "actor_attributes_json": '{"name":"worker"}',
+                })
+                rows = database.get_docker_events()
+
+        self.assertEqual(rows[0]["event_type"], "die")
+        self.assertEqual(rows[0]["event_attributes"], {"name": "worker"})
+        self.assertFalse(duplicate_inserted)
+
+    def test_legacy_inspection_data_is_retained_and_labeled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "serverwatch.db"
+            with patch.object(database, "DB_PATH", path):
+                with database.get_connection() as conn:
+                    conn.execute("""
+                        CREATE TABLE docker_events (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            event_key TEXT NOT NULL UNIQUE,
+                            timestamp INTEGER NOT NULL,
+                            event_type TEXT NOT NULL,
+                            container_id TEXT,
+                            container_name TEXT,
+                            status TEXT,
+                            exit_code INTEGER,
+                            restart_count INTEGER,
+                            oom_killed INTEGER,
+                            started_at TEXT,
+                            finished_at TEXT,
+                            error_message TEXT,
+                            actor_attributes_json TEXT
+                        )
+                    """)
+                    conn.execute("""
+                        INSERT INTO docker_events (
+                            event_key, timestamp, event_type, container_id,
+                            container_name, status, exit_code, restart_count
+                        )
+                        VALUES ('old:worker:die', ?, 'die', 'worker', 'worker',
+                                'exited', 137, 2)
+                    """, (int(time.time()),))
+
+                database.init_db()
+                rows = database.get_docker_events()
+
+        inspection = rows[0]["legacy_post_event_inspection"]
+        self.assertEqual(inspection["source"], "post-event container inspection")
+        self.assertIsNone(inspection["inspection_time"])
+        self.assertEqual(inspection["state"]["exit_code"], 137)
+
+    def test_collection_window_persists_across_restarts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(database, "DB_PATH", Path(directory) / "serverwatch.db"):
+                database.init_db()
+                first = database.get_docker_event_collection_state()
+                database.record_docker_event_poll_success(200)
+                database.record_docker_event_poll_failure(
+                    "temporary daemon error",
+                    failed_at=201,
+                )
+                later = database.get_docker_event_collection_state()
+
+        self.assertEqual(first["collection_started_at"], later["collection_started_at"])
+        self.assertEqual(later["last_success_at"], 200)
+        self.assertEqual(later["last_error"], "temporary daemon error")
 
 
 if __name__ == "__main__":

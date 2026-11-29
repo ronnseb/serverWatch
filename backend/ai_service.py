@@ -2,8 +2,13 @@
 
 import asyncio
 import json
+import logging
+import time
+from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from pydantic import BaseModel, Field, StrictStr, ValidationError, field_validator
 
 
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -12,6 +17,9 @@ OLLAMA_TIMEOUT_SECONDS = 180
 OLLAMA_STATUS_TIMEOUT_SECONDS = 3
 MAX_CONTEXT_TOKENS = 4096
 MAX_RESPONSE_TOKENS = 512
+OLLAMA_KEEP_ALIVE = "10m"
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "You are ServerWatch AI, a Linux server monitoring and troubleshooting "
@@ -23,10 +31,39 @@ SYSTEM_PROMPT = (
     "trends, Docker states, and practical troubleshooting steps. You are "
     "read-only: never claim to have executed commands, changed configuration, "
     "restarted containers, or fixed anything. You have no ability to run tools "
-    "or commands."
+    "or commands. Docker stop events indicate an observed state change only; "
+    "never infer who initiated one or claim a person manually stopped a container. "
+    "Docker event timestamps and actor attributes are event-time data. Any "
+    "legacy_post_event_inspection is from a later inspection and must not be "
+    "treated as the container state at event time. Docker event history only "
+    "starts at the supplied collection_started_at; acknowledge unavailable "
+    "history and possible collection gaps. An empty event list is not proof "
+    "that no Docker events occurred, and never invent uncollected events."
+)
+
+ANALYSIS_RETRY_PROMPT = (
+    "\n\nYour previous response did not satisfy the required JSON schema. "
+    "Return a corrected JSON object with non-empty string values for title, "
+    "explanation, recommendation, and severity exactly one of info, warning, "
+    "or critical. Do not include markdown or extra fields."
 )
 
 _inference_lock = asyncio.Lock()
+
+
+class AnalysisResponse(BaseModel):
+    title: StrictStr = Field(min_length=1, max_length=160)
+    explanation: StrictStr = Field(min_length=1, max_length=6000)
+    recommendation: StrictStr = Field(min_length=1, max_length=2000)
+    severity: Literal["info", "warning", "critical"]
+
+    @field_validator("title", "explanation", "recommendation")
+    @classmethod
+    def require_non_whitespace_text(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Field must contain non-whitespace text.")
+        return value
 
 
 class OllamaError(Exception):
@@ -71,7 +108,8 @@ async def get_status():
             "/api/tags",
             timeout=OLLAMA_STATUS_TIMEOUT_SECONDS,
         )
-    except OllamaError:
+    except OllamaError as error:
+        logger.warning("Ollama status check failed: %s", error)
         return {
             "status": "offline",
             "reachable": False,
@@ -94,8 +132,12 @@ async def get_status():
 
 
 async def _generate(user_prompt, response_format=None):
+    prompt_size_bytes = len(
+        f"{SYSTEM_PROMPT}\n{user_prompt}".encode("utf-8")
+    )
     payload = {
         "model": OLLAMA_MODEL,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
         "stream": False,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -110,7 +152,12 @@ async def _generate(user_prompt, response_format=None):
     if response_format is not None:
         payload["format"] = response_format
 
-    async with _inference_lock:
+    lock_started = time.perf_counter()
+    await _inference_lock.acquire()
+    lock_wait_seconds = time.perf_counter() - lock_started
+    request_started = time.perf_counter()
+    response = {}
+    try:
         try:
             response = await asyncio.to_thread(
                 _request_json,
@@ -118,8 +165,30 @@ async def _generate(user_prompt, response_format=None):
                 payload,
                 OLLAMA_TIMEOUT_SECONDS,
             )
-        except OllamaError:
+        except OllamaError as error:
+            logger.exception("Ollama inference request failed: %s", error)
             raise
+    finally:
+        inference_seconds = time.perf_counter() - request_started
+        server_timings = response if isinstance(response, dict) else {}
+        logger.info(
+            "Ollama timing model=%s lock_wait=%.3fs request=%.3fs "
+            "server_total=%.3fs model_load=%.3fs prompt_eval=%.3fs "
+            "generation=%.3fs prompt_bytes=%d approx_prompt_tokens=%d "
+            "prompt_tokens=%s generated_tokens=%s",
+            OLLAMA_MODEL,
+            lock_wait_seconds,
+            inference_seconds,
+            (server_timings.get("total_duration") or 0) / 1_000_000_000,
+            (server_timings.get("load_duration") or 0) / 1_000_000_000,
+            (server_timings.get("prompt_eval_duration") or 0) / 1_000_000_000,
+            (server_timings.get("eval_duration") or 0) / 1_000_000_000,
+            prompt_size_bytes,
+            prompt_size_bytes // 4,
+            server_timings.get("prompt_eval_count"),
+            server_timings.get("eval_count"),
+        )
+        _inference_lock.release()
 
     try:
         message = response["message"]["content"]
@@ -128,6 +197,7 @@ async def _generate(user_prompt, response_format=None):
 
     if not isinstance(message, str) or not message.strip():
         raise OllamaResponseError("Ollama returned an empty assistant response.")
+
     return message.strip()
 
 
@@ -136,7 +206,9 @@ async def answer_question(question, server_context):
     prompt = (
         "Answer the user's question using the following ServerWatch telemetry. "
         "State when information is unavailable and avoid treating absent values "
-        "as zero.\n\n"
+        "as zero. For Docker events, acknowledge the supplied collection window "
+        "and possible gaps; do not infer missing events or event-time state from "
+        "later inspections.\n\n"
         f"ServerWatch telemetry (JSON):\n{json.dumps(server_context, separators=(',', ':'))}"
         f"\n\nUser question:\n{question}"
     )
@@ -151,7 +223,27 @@ async def generate_analysis(server_context):
         "severity. severity must be one of info, warning, critical. Do not "
         "include markdown fences. The explanation must distinguish observed "
         "facts from possible causes. Mention missing measurements as unavailable "
-        "and do not invent facts.\n\n"
+        "and do not invent facts. For Docker events, explicitly respect the "
+        "collection start time and possible gaps, and do not treat later "
+        "inspection state as event-time evidence.\n\n"
         f"ServerWatch telemetry (JSON):\n{json.dumps(server_context, separators=(',', ':'))}"
     )
-    return await _generate(prompt, response_format="json")
+    for attempt in range(2):
+        try:
+            response = await _generate(
+                prompt,
+                response_format="json",
+            )
+            analysis = AnalysisResponse.model_validate_json(response)
+            return analysis.model_dump_json()
+        except (OllamaResponseError, ValidationError, ValueError, TypeError) as error:
+            logger.warning(
+                "Ollama analysis validation failed on attempt %d/2: %s",
+                attempt + 1,
+                error,
+            )
+            if attempt == 1:
+                raise OllamaResponseError(
+                    f"Ollama returned an invalid analysis after retry: {error}"
+                ) from error
+            prompt += ANALYSIS_RETRY_PROMPT
