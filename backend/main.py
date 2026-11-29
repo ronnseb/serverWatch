@@ -2,18 +2,24 @@
 import asyncio
 import json
 import logging
+import os
 import socket
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from typing import Literal
+from urllib.parse import urlsplit
 
 import docker
 import psutil
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 import ai_service
+import hardware_info
+import network_monitor
 from ai_service import OllamaError, OllamaResponseError, OllamaUnavailable
 from database import (
     get_container_history,
@@ -23,18 +29,64 @@ from database import (
     get_history,
     get_insights,
     init_db,
+    insert_container_metrics,
     insert_insight,
 )
 from docker_event_collector import docker_event_collector
-from metrics_collector import collect_metrics, metrics_collector
+from metrics_collector import collect_metrics, get_cpu_temperature, metrics_collector
 
 
 logger = logging.getLogger(__name__)
 
+DEVELOPMENT_CORS_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
 AI_CONTEXT_SAMPLE_LIMIT = 12
 AI_CONTEXT_CONTAINER_LIMIT = 20
 AI_CONTEXT_EVENT_LIMIT = 12
 AI_CONTEXT_TEXT_LIMIT = 300
+
+
+def _runtime_environment():
+    return os.environ.get("SERVERWATCH_ENV", "production").strip().lower()
+
+
+def _configured_cors_origins():
+    configured_origins = os.environ.get("SERVERWATCH_CORS_ORIGINS")
+    if configured_origins is None:
+        return list(DEVELOPMENT_CORS_ORIGINS) if _runtime_environment() == "development" else []
+
+    origins = []
+    for origin in configured_origins.split(","):
+        origin = origin.strip().rstrip("/")
+        if not origin:
+            continue
+        try:
+            parsed = urlsplit(origin)
+            port = parsed.port
+        except ValueError as error:
+            raise RuntimeError(
+                "SERVERWATCH_CORS_ORIGINS must contain valid HTTP(S) origins."
+            ) from error
+        if (
+            origin == "*"
+            or parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or not parsed.hostname
+            or port == 0
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise RuntimeError(
+                "SERVERWATCH_CORS_ORIGINS must contain exact HTTP(S) origins."
+            )
+        if origin not in origins:
+            origins.append(origin)
+    return origins
 
 
 class AIStatusResponse(BaseModel):
@@ -221,7 +273,11 @@ def _get_ai_context(hours):
         len(container_data["current"]),
     )
     stage_started = time.perf_counter()
-    container_history = get_container_history(hours)
+    container_history = get_container_history(
+        hours,
+        samples_per_container=AI_CONTEXT_SAMPLE_LIMIT,
+        container_limit=AI_CONTEXT_CONTAINER_LIMIT,
+    )
     logger.info(
         "AI context stage=docker_history elapsed=%.3fs records=%d",
         time.perf_counter() - stage_started,
@@ -260,8 +316,15 @@ def _get_ai_context(hours):
         "historical_metrics": _summarize_history(history),
         "docker": {
             **container_data,
-            "historical_samples": _sample_records(container_history),
+            "lifecycle_event_source": "Docker daemon observations",
+            "management_actions_supported": False,
+            "historical_samples": container_history,
             "historical_sample_count": len(container_history),
+            "historical_period": {
+                "start": container_history[0]["timestamp"] if container_history else None,
+                "end": container_history[-1]["timestamp"] if container_history else None,
+                "sampling": "evenly spaced per container across the selected period",
+            },
             "lifecycle_events": docker_events,
             "event_collection": {
                 **docker_collection_state,
@@ -280,7 +343,12 @@ def _get_ai_context(hours):
                 "available" if history else "no historical samples in this period"
             ),
             "docker_history": (
-                "available" if container_history else "no historical samples available"
+                (
+                    "available; representative samples are evenly spaced per "
+                    "container across the selected period"
+                    if container_history
+                    else "no historical samples available"
+                )
             ),
             "docker_lifecycle_events": (
                 (
@@ -338,21 +406,39 @@ async def lifespan(app: FastAPI):
 
     collector_task = asyncio.create_task(metrics_collector())
     docker_collector_task = asyncio.create_task(docker_event_collector())
+    container_metrics_task = asyncio.create_task(container_metrics_collector())
 
     try:
         yield
     finally:
         collector_task.cancel()
         docker_collector_task.cancel()
+        container_metrics_task.cancel()
 
         try:
             await asyncio.gather(
                 collector_task,
                 docker_collector_task,
+                container_metrics_task,
                 return_exceptions=True,
             )
         except asyncio.CancelledError:
             raise
+
+
+def collect_and_store_container_metrics():
+    containers = get_containers(include_stats=True)
+    insert_container_metrics(containers)
+
+
+async def container_metrics_collector():
+    """Persist one read-only Docker resource sample about once per minute."""
+    while True:
+        try:
+            await asyncio.to_thread(collect_and_store_container_metrics)
+        except Exception:
+            logger.exception("Docker container metrics collection failed")
+        await asyncio.sleep(60)
 
 
 app = FastAPI(
@@ -360,17 +446,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://100.110.65.94",
-    ],
+    allow_origins=_configured_cors_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type"],
 )
 
 
@@ -393,6 +474,33 @@ def get_metrics():
         "disk_percent": psutil.disk_usage("/").percent,
         "uptime_seconds": int(time.time() - psutil.boot_time()),
     }
+
+
+@app.get("/hardware")
+def get_hardware():
+    hardware = hardware_info.collect_hardware_info()
+    hardware["cpu"]["temperature_c"] = get_cpu_temperature()
+    return hardware
+
+
+@app.get("/network")
+def get_network():
+    snapshot = network_monitor.collect_network_snapshot()
+    try:
+        interface_addresses = psutil.net_if_addrs()
+    except (OSError, psutil.Error):
+        interface_addresses = {}
+
+    for interface in snapshot["interfaces"]:
+        addresses = interface_addresses.get(interface["name"], [])
+        interface["ip_addresses"] = [
+            address.address
+            for address in addresses
+            if address.family in (socket.AF_INET, socket.AF_INET6)
+            and address.address
+        ]
+
+    return snapshot
 
 
 @app.get("/metrics/history")
@@ -436,6 +544,47 @@ async def ai_chat(request: AIChatRequest):
         generated_at=int(time.time()),
         period_hours=request.hours,
         history_samples=context["historical_metrics"]["sample_count"],
+    )
+
+
+@app.post("/ai/chat/stream")
+async def ai_chat_stream(request: AIChatRequest):
+    request_started = time.perf_counter()
+    context = await asyncio.to_thread(_get_ai_context, request.hours)
+
+    async def stream_events():
+        try:
+            async for content in ai_service.stream_answer_question(
+                request.message,
+                context,
+            ):
+                yield json.dumps(
+                    {"type": "token", "content": content},
+                    separators=(",", ":"),
+                ) + "\n"
+        except OllamaUnavailable:
+            yield json.dumps({
+                "type": "error",
+                "detail": "The local Ollama service is unavailable or timed out.",
+            }) + "\n"
+        except OllamaError:
+            yield json.dumps({
+                "type": "error",
+                "detail": "The local Ollama service returned an invalid response.",
+            }) + "\n"
+        else:
+            yield json.dumps({
+                "type": "done",
+                "elapsed_seconds": round(time.perf_counter() - request_started, 3),
+            }, separators=(",", ":")) + "\n"
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -540,6 +689,38 @@ def _cpu_percent(stats):
     )
 
 
+def _network_byte_totals(stats):
+    networks = stats.get("networks")
+    if not isinstance(networks, dict):
+        return None, None
+
+    def total(field):
+        values = [
+            network[field]
+            for network in networks.values()
+            if isinstance(network, dict)
+            and isinstance(network.get(field), int)
+            and not isinstance(network.get(field), bool)
+        ]
+        return sum(values) if values else None
+
+    return total("rx_bytes"), total("tx_bytes")
+
+
+def _image_reference_parts(reference):
+    if not reference:
+        return None, None, None
+
+    image, separator, digest = reference.partition("@")
+    final_component = image.rsplit("/", 1)[-1]
+    if ":" in final_component:
+        image_name, tag = image.rsplit(":", 1)
+    else:
+        image_name, tag = image, None
+
+    return image_name, tag, digest if separator else None
+
+
 @app.get("/containers")
 def get_containers(include_stats=True):
     client = None
@@ -560,22 +741,50 @@ def get_containers(include_stats=True):
         stats_seconds = 0.0
 
         for container in containers:
-            inspect_started = time.perf_counter()
-            try:
-                container.reload()
-            except docker.errors.NotFound:
-                continue
-            finally:
-                inspect_seconds += time.perf_counter() - inspect_started
+            if include_stats:
+                inspect_started = time.perf_counter()
+                try:
+                    container.reload()
+                except docker.errors.NotFound:
+                    continue
+                finally:
+                    inspect_seconds += time.perf_counter() - inspect_started
 
             attrs = container.attrs
-            state = attrs.get("State", {})
+            state_value = attrs.get("State")
+            state = state_value if isinstance(state_value, dict) else {}
+            config = attrs.get("Config")
+            config = config if isinstance(config, dict) else {}
 
-            status = state.get("Status") or container.status
-            health = state.get("Health", {}).get("Status")
+            status = (
+                state.get("Status")
+                or (state_value if isinstance(state_value, str) else None)
+                or attrs.get("Status")
+                or container.status
+            )
+            health_state = state.get("Health")
+            health = (
+                health_state.get("Status")
+                if isinstance(health_state, dict)
+                else None
+            )
 
             cpu_percent = None
             memory_usage_bytes = None
+            host_config = attrs.get("HostConfig")
+            host_config = host_config if isinstance(host_config, dict) else {}
+            configured_memory_limit = host_config.get("Memory")
+            memory_limit_configured = (
+                isinstance(configured_memory_limit, int)
+                and not isinstance(configured_memory_limit, bool)
+            )
+            memory_limit_bytes = (
+                configured_memory_limit
+                if memory_limit_configured and configured_memory_limit > 0
+                else None
+            )
+            network_received_bytes = None
+            network_transmitted_bytes = None
 
             if include_stats and status == "running":
                 stats_started = time.perf_counter()
@@ -588,19 +797,35 @@ def get_containers(include_stats=True):
 
                 if stats:
                     cpu_percent = _cpu_percent(stats)
-                    memory_usage_bytes = (
-                        stats.get("memory_stats", {}).get("usage")
-                    )
+                    memory_stats = stats.get("memory_stats", {})
+                    if isinstance(memory_stats, dict):
+                        memory_usage_bytes = memory_stats.get("usage")
+                    (
+                        network_received_bytes,
+                        network_transmitted_bytes,
+                    ) = _network_byte_totals(stats)
 
             result.append(
                 {
-                    "name": attrs.get("Name", container.name).lstrip("/"),
+                    "name": (
+                        attrs.get("Name")
+                        or next(iter(attrs.get("Names") or []), None)
+                        or container.name
+                    ).lstrip("/"),
                     "id": container.short_id,
-                    "image": attrs.get("Config", {}).get("Image", ""),
+                    "image": config.get("Image") or attrs.get("Image") or "",
                     "status": status,
                     "health_status": health,
                     "cpu_percent": cpu_percent,
                     "memory_usage_bytes": memory_usage_bytes,
+                    "memory_limit_bytes": memory_limit_bytes,
+                    "memory_limit_configured": (
+                        configured_memory_limit > 0
+                        if memory_limit_configured
+                        else None
+                    ),
+                    "network_received_bytes": network_received_bytes,
+                    "network_transmitted_bytes": network_transmitted_bytes,
                     "full_id": attrs.get("Id", container.id),
                     "restart_count": attrs.get("RestartCount"),
                     "exit_code": state.get("ExitCode"),
@@ -629,6 +854,167 @@ def get_containers(include_stats=True):
             detail="Unable to connect to the Docker daemon",
         ) from exc
 
+    finally:
+        if client is not None:
+            client.close()
+
+
+@app.get("/containers/{container_id}/details")
+def get_container_details(container_id: str):
+    client = None
+    try:
+        client = docker.from_env()
+        container = client.containers.get(container_id)
+        container.reload()
+        attrs = container.attrs
+        config = attrs.get("Config") or {}
+        state = attrs.get("State") or {}
+        health_check = config.get("Healthcheck") or {}
+        health_test = health_check.get("Test") or []
+        health_check_configured = bool(
+            health_test
+            and isinstance(health_test, list)
+            and health_test[0] != "NONE"
+        )
+        image_reference = config.get("Image")
+        image_name, image_tag, image_digest = _image_reference_parts(image_reference)
+
+        network_settings = attrs.get("NetworkSettings") or {}
+        attached_networks = network_settings.get("Networks") or {}
+        networks = [
+            {
+                "name": name,
+                "ip_address": network.get("IPAddress") or None,
+                "gateway": network.get("Gateway") or None,
+            }
+            for name, network in attached_networks.items()
+            if isinstance(network, dict)
+        ]
+        ip_address = network_settings.get("IPAddress") or next(
+            (network["ip_address"] for network in networks if network["ip_address"]),
+            None,
+        )
+
+        published_ports = []
+        for container_port, bindings in (network_settings.get("Ports") or {}).items():
+            for binding in bindings or []:
+                if isinstance(binding, dict):
+                    published_ports.append(
+                        {
+                            "container_port": container_port,
+                            "host_ip": binding.get("HostIp") or None,
+                            "host_port": binding.get("HostPort") or None,
+                        }
+                    )
+
+        mounts = [
+            {
+                "type": mount.get("Type") or None,
+                "source": mount.get("Source") or None,
+                "destination": mount.get("Destination") or None,
+                "read_write": mount.get("RW"),
+                "mode": mount.get("Mode") or None,
+            }
+            for mount in (attrs.get("Mounts") or [])
+            if isinstance(mount, dict)
+        ]
+
+        health_state = state.get("Health")
+        if not isinstance(health_state, dict):
+            health_state = {}
+        health_checks = [
+            {
+                "started_at": check.get("Start") or None,
+                "completed_at": check.get("End") or None,
+                "exit_code": check.get("ExitCode"),
+            }
+            for check in (health_state.get("Log") or [])[-3:]
+            if isinstance(check, dict)
+        ]
+
+        events = []
+        events_available = True
+        event_collection_started_at = None
+        try:
+            recorded_events = get_docker_events(
+                hours=24,
+                limit=20,
+                container_id=attrs.get("Id", container.id),
+            )
+            events = [
+                {
+                    "timestamp": event.get("timestamp"),
+                    "event_type": event.get("event_type"),
+                }
+                for event in recorded_events
+            ]
+            collection_state = get_docker_event_collection_state()
+            event_collection_started_at = collection_state.get(
+                "collection_started_at"
+            )
+        except sqlite3.Error:
+            logger.exception("Unable to read recorded Docker events")
+            events_available = False
+
+        current_status = state.get("Status") or container.status
+        return {
+            "container_id": attrs.get("Id", container.id),
+            "name": (attrs.get("Name") or container.name).lstrip("/"),
+            "image": image_reference,
+            "image_name": image_name,
+            "image_tag": image_tag,
+            "image_digest": image_digest,
+            "created_at": attrs.get("Created") or None,
+            "started_at": state.get("StartedAt") or None,
+            "finished_at": state.get("FinishedAt") or None,
+            "status": current_status,
+            "exit_code": (
+                state.get("ExitCode")
+                if current_status in {"exited", "dead"}
+                else None
+            ),
+            "error_message": state.get("Error") or None,
+            "restart_count": attrs.get("RestartCount"),
+            "health_status": health_state.get("Status"),
+            "health_check": {
+                "configured": health_check_configured,
+                "interval_ns": health_check.get("Interval") if health_check_configured else None,
+                "timeout_ns": health_check.get("Timeout") if health_check_configured else None,
+                "retries": health_check.get("Retries") if health_check_configured else None,
+                "start_period_ns": health_check.get("StartPeriod") if health_check_configured else None,
+                "recent_checks": health_checks,
+            },
+            "resource_usage": {
+                "cpu_percent": None,
+                "memory_usage_bytes": None,
+                "memory_limit_bytes": None,
+                "network_received_bytes": None,
+                "network_transmitted_bytes": None,
+                "writable_layer_size_bytes": attrs.get("SizeRw"),
+            },
+            "network": {
+                "ip_address": ip_address,
+                "mode": (attrs.get("HostConfig") or {}).get("NetworkMode") or None,
+                "networks": networks,
+                "published_ports": published_ports,
+            },
+            "mounts": mounts,
+            "events": events,
+            "events_available": events_available,
+            "event_collection_started_at": event_collection_started_at,
+        }
+
+    except docker.errors.NotFound as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Container no longer exists",
+        ) from exc
+    except docker.errors.DockerException as exc:
+        logger.exception("Docker API container detail request failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to retrieve container details from Docker",
+        ) from exc
     finally:
         if client is not None:
             client.close()

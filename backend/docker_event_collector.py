@@ -14,6 +14,7 @@ from database import (
     insert_docker_event,
     record_docker_event_poll_failure,
     record_docker_event_poll_success,
+    sanitize_docker_event_attributes,
 )
 
 
@@ -65,7 +66,7 @@ class _PollControl:
 def _event_record(event):
     """Translate only information carried by the Docker event itself."""
     actor = event.get("Actor") or {}
-    attributes = actor.get("Attributes") or {}
+    attributes = sanitize_docker_event_attributes(actor.get("Attributes"))
     container_id = actor.get("ID") or event.get("id")
     event_type = event.get("Action") or event.get("status")
     attributes_json = json.dumps(

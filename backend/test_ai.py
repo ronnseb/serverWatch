@@ -1,13 +1,14 @@
 import asyncio
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
-from urllib.error import URLError
 
+import httpx
 from fastapi import HTTPException
 from pydantic import ValidationError
 
@@ -18,11 +19,28 @@ import main
 
 
 class OllamaServiceTests(unittest.TestCase):
+    def test_remote_plain_http_ollama_endpoint_is_rejected(self):
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "http://192.0.2.10:11434"},
+        ):
+            with self.assertRaises(RuntimeError):
+                ai_service._configured_ollama_base_url()
+
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "https://ollama.example:11434"},
+        ):
+            self.assertEqual(
+                ai_service._configured_ollama_base_url(),
+                "https://ollama.example:11434",
+            )
+
     def test_status_reports_model_available(self):
         with patch.object(
             ai_service,
             "_request_json",
-            return_value={"models": [{"name": "qwen2.5:3b"}]},
+            new=AsyncMock(return_value={"models": [{"name": "qwen2.5:3b"}]}),
         ):
             result = asyncio.run(ai_service.get_status())
 
@@ -33,7 +51,7 @@ class OllamaServiceTests(unittest.TestCase):
         with patch.object(
             ai_service,
             "_request_json",
-            return_value={"models": [{"name": "other:latest"}]},
+            new=AsyncMock(return_value={"models": [{"name": "other:latest"}]}),
         ):
             result = asyncio.run(ai_service.get_status())
 
@@ -45,7 +63,7 @@ class OllamaServiceTests(unittest.TestCase):
         with patch.object(
             ai_service,
             "_request_json",
-            side_effect=ai_service.OllamaUnavailable("offline"),
+            new=AsyncMock(side_effect=ai_service.OllamaUnavailable("offline")),
         ):
             result = asyncio.run(ai_service.get_status())
 
@@ -53,9 +71,193 @@ class OllamaServiceTests(unittest.TestCase):
         self.assertFalse(result["reachable"])
 
     def test_connection_errors_are_normalized(self):
-        with patch.object(ai_service, "urlopen", side_effect=URLError("refused")):
+        def fail_connection(request):
+            raise httpx.ConnectError("refused", request=request)
+
+        transport = httpx.MockTransport(fail_connection)
+
+        async def request():
+            return await ai_service._request_json("/api/tags")
+
+        with patch.object(
+            ai_service,
+            "_new_client",
+            side_effect=lambda timeout: httpx.AsyncClient(
+                transport=transport,
+                timeout=timeout,
+            ),
+        ):
             with self.assertRaises(ai_service.OllamaUnavailable):
-                ai_service._request_json("/api/tags")
+                asyncio.run(request())
+
+    def test_chat_stream_yields_ollama_tokens_and_requests_streaming(self):
+        class FakeStream(httpx.AsyncByteStream):
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+                self.closed = False
+
+            async def __aiter__(self):
+                for chunk in self.chunks:
+                    yield chunk
+
+            async def aclose(self):
+                self.closed = True
+
+        fake_stream = FakeStream([
+            b'{"message":{"content":"Hello "},"done":false}\n',
+            b'{"message":{"content":"there."},"done":false}\n',
+            b'{"done":true,"eval_count":2}\n',
+        ])
+        requests = []
+        transport = httpx.MockTransport(
+            lambda request: (
+                requests.append(request)
+                or httpx.Response(200, stream=fake_stream)
+            )
+        )
+
+        async def collect():
+            return [
+                token
+                async for token in ai_service.stream_answer_question(
+                    "How is the server?",
+                    {"cpu_percent": 20},
+                )
+            ]
+
+        with patch.object(
+            ai_service,
+            "_new_client",
+            side_effect=lambda timeout: httpx.AsyncClient(
+                transport=transport,
+                timeout=timeout,
+            ),
+        ):
+            tokens = asyncio.run(collect())
+
+        payload = json.loads(requests[0].content)
+        self.assertTrue(payload["stream"])
+        self.assertEqual(tokens, ["Hello ", "there."])
+        self.assertTrue(fake_stream.closed)
+
+    def test_chat_stream_cancellation_closes_response_and_releases_lock(self):
+        class HangingStream(httpx.AsyncByteStream):
+            def __init__(self):
+                self.closed = False
+
+            async def __aiter__(self):
+                yield b'{"message":{"content":"partial"},"done":false}\n'
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                self.closed = True
+                self.lock_was_held_on_close = ai_service._inference_lock.locked()
+
+        fake_stream = HangingStream()
+        transport = httpx.MockTransport(
+            lambda _request: httpx.Response(200, stream=fake_stream)
+        )
+
+        async def cancel_after_first_token():
+            stream = ai_service.stream_answer_question("question", {})
+            token = await anext(stream)
+            await stream.aclose()
+            return token
+
+        with patch.object(
+            ai_service,
+            "_new_client",
+            side_effect=lambda timeout: httpx.AsyncClient(
+                transport=transport,
+                timeout=timeout,
+            ),
+        ):
+            token = asyncio.run(cancel_after_first_token())
+
+        self.assertEqual(token, "partial")
+        self.assertTrue(fake_stream.closed)
+        self.assertTrue(fake_stream.lock_was_held_on_close)
+        self.assertFalse(ai_service._inference_lock.locked())
+
+    def test_chat_stream_timeout_closes_response_and_releases_lock(self):
+        class SlowStream(httpx.AsyncByteStream):
+            def __init__(self):
+                self.closed = False
+
+            async def __aiter__(self):
+                await asyncio.sleep(0.1)
+                yield b'{"message":{"content":"late"},"done":false}\n'
+
+            async def aclose(self):
+                self.closed = True
+
+        fake_stream = SlowStream()
+        transport = httpx.MockTransport(
+            lambda _request: httpx.Response(200, stream=fake_stream)
+        )
+
+        async def read_first_token():
+            stream = ai_service.stream_answer_question("question", {})
+            return await anext(stream)
+
+        with (
+            patch.object(ai_service, "OLLAMA_TIMEOUT_SECONDS", 0.01),
+            patch.object(
+                ai_service,
+                "_new_client",
+                side_effect=lambda timeout: httpx.AsyncClient(
+                    transport=transport,
+                    timeout=timeout,
+                ),
+            ),
+        ):
+            with self.assertRaises(ai_service.OllamaUnavailable):
+                asyncio.run(read_first_token())
+
+        self.assertTrue(fake_stream.closed)
+        self.assertFalse(ai_service._inference_lock.locked())
+
+    def test_chat_stream_raises_safe_error_after_partial_response(self):
+        class ErrorStream(httpx.AsyncByteStream):
+            def __init__(self):
+                self.chunks = iter([
+                    b'{"message":{"content":"partial"},"done":false}\n',
+                    b'{"error":"private model detail"}\n',
+                ])
+                self.closed = False
+
+            async def __aiter__(self):
+                for chunk in self.chunks:
+                    yield chunk
+
+            async def aclose(self):
+                self.closed = True
+
+        fake_stream = ErrorStream()
+        transport = httpx.MockTransport(
+            lambda _request: httpx.Response(200, stream=fake_stream)
+        )
+
+        async def consume():
+            stream = ai_service.stream_answer_question("question", {})
+            first_token = await anext(stream)
+            with self.assertRaises(ai_service.OllamaResponseError):
+                await anext(stream)
+            return first_token
+
+        with patch.object(
+            ai_service,
+            "_new_client",
+            side_effect=lambda timeout: httpx.AsyncClient(
+                transport=transport,
+                timeout=timeout,
+            ),
+        ):
+            first_token = asyncio.run(consume())
+
+        self.assertEqual(first_token, "partial")
+        self.assertTrue(fake_stream.closed)
+        self.assertFalse(ai_service._inference_lock.locked())
 
     def test_analysis_uses_json_mode_and_bounded_generation_options(self):
         response = {
@@ -66,10 +268,14 @@ class OllamaServiceTests(unittest.TestCase):
                 )
             }
         }
-        with patch.object(ai_service, "_request_json", return_value=response) as request:
+        with patch.object(
+            ai_service,
+            "_request_json",
+            new=AsyncMock(return_value=response),
+        ) as request:
             asyncio.run(ai_service.generate_analysis({"cpu_percent": 20}))
 
-        payload = request.call_args.args[1]
+        payload = request.await_args.args[1]
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["model"], "qwen2.5:3b")
         self.assertEqual(payload["options"]["num_ctx"], 4096)
@@ -104,6 +310,14 @@ class OllamaServiceTests(unittest.TestCase):
                 asyncio.run(ai_service.generate_analysis({"cpu_percent": 20}))
 
         self.assertEqual(generate.await_count, 2)
+
+    def test_analysis_rejects_extra_schema_fields(self):
+        with self.assertRaises(ValidationError):
+            ai_service.AnalysisResponse.model_validate_json(
+                '{"title":"Stable","explanation":"Observed data.",'
+                '"recommendation":"Continue monitoring.","severity":"info",'
+                '"unrequested":"value"}'
+            )
 
 
 class DockerEventCollectorTests(unittest.TestCase):
@@ -312,6 +526,11 @@ class AIEndpointTests(unittest.TestCase):
 
         self.assertEqual(context["docker"]["lifecycle_events"], [docker_event])
         self.assertEqual(
+            context["docker"]["lifecycle_event_source"],
+            "Docker daemon observations",
+        )
+        self.assertFalse(context["docker"]["management_actions_supported"])
+        self.assertEqual(
             context["docker"]["current"][0]["current_state"]["status"],
             "running",
         )
@@ -342,6 +561,36 @@ class AIEndpointTests(unittest.TestCase):
         )
         self.assertEqual(result.response, "Historical metrics are unavailable.")
         self.assertEqual(result.history_samples, 0)
+
+    def test_streaming_chat_emits_token_and_completion_events(self):
+        async def fake_stream(_message, _context):
+            yield "Hello "
+            yield "there."
+
+        with (
+            patch.object(main, "_get_ai_context", return_value=self.context),
+            patch.object(ai_service, "stream_answer_question", new=fake_stream),
+        ):
+            response = asyncio.run(main.ai_chat_stream(
+                main.AIChatRequest(message="How is the server?")
+            ))
+
+            async def collect():
+                return [line async for line in response.body_iterator]
+
+            events = [
+                json.loads(line)
+                for line in asyncio.run(collect())
+            ]
+        self.assertEqual(
+            events[:2],
+            [
+                {"type": "token", "content": "Hello "},
+                {"type": "token", "content": "there."},
+            ],
+        )
+        self.assertEqual(events[2]["type"], "done")
+        self.assertGreaterEqual(events[2]["elapsed_seconds"], 0)
 
     def test_chat_returns_service_unavailable_when_ollama_is_offline(self):
         with (
@@ -421,7 +670,9 @@ class InsightDatabaseTests(unittest.TestCase):
                     "event_type": "die",
                     "container_id": "container-id",
                     "container_name": "worker",
-                    "actor_attributes_json": '{"name":"worker"}',
+                    "actor_attributes_json": (
+                        '{"name":"worker","com.example.token":"secret-value"}'
+                    ),
                 })
                 duplicate_inserted = database.insert_docker_event({
                     "event_key": "1735689660000000000:container-id:die",
@@ -437,6 +688,80 @@ class InsightDatabaseTests(unittest.TestCase):
         self.assertEqual(rows[0]["event_type"], "die")
         self.assertEqual(rows[0]["event_attributes"], {"name": "worker"})
         self.assertFalse(duplicate_inserted)
+
+    def test_container_metric_samples_are_persisted_with_network_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(database, "DB_PATH", Path(directory) / "serverwatch.db"):
+                database.init_db()
+                sampled_at = int(time.time())
+                database.insert_container_metrics(
+                    [{
+                        "full_id": "full-container-id",
+                        "name": "worker",
+                        "image": "worker:2",
+                        "status": "running",
+                        "health_status": "healthy",
+                        "cpu_percent": 12.5,
+                        "memory_usage_bytes": 2048,
+                        "memory_limit_bytes": 4096,
+                        "network_received_bytes": 300,
+                        "network_transmitted_bytes": 400,
+                        "restart_count": 1,
+                        "started_at": "2025-01-01T00:00:00Z",
+                        "exit_code": 0,
+                    }],
+                    sampled_at=sampled_at,
+                )
+                rows = database.get_container_history(hours=1)
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["timestamp"], sampled_at)
+        self.assertEqual(rows[0]["network_rx_bytes"], 300)
+        self.assertEqual(rows[0]["network_tx_bytes"], 400)
+        self.assertEqual(rows[0]["cpu_percent"], 12.5)
+
+    def test_container_history_sampling_spans_the_requested_period(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(database, "DB_PATH", Path(directory) / "serverwatch.db"):
+                database.init_db()
+                now = int(time.time())
+                for index in range(60):
+                    database.insert_container_metrics(
+                        [{
+                            "full_id": "container-id",
+                            "name": "worker",
+                            "cpu_percent": float(index),
+                        }],
+                        sampled_at=now - (59 - index) * 60,
+                    )
+                rows = database.get_container_history(
+                    hours=2,
+                    samples_per_container=6,
+                    container_limit=1,
+                )
+
+        self.assertLessEqual(len(rows), 7)
+        self.assertEqual(rows[0]["timestamp"], now - 59 * 60)
+        self.assertEqual(rows[-1]["timestamp"], now)
+        self.assertGreater(rows[-1]["timestamp"] - rows[0]["timestamp"], 3000)
+
+    def test_docker_events_can_be_filtered_by_container_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(database, "DB_PATH", Path(directory) / "serverwatch.db"):
+                database.init_db()
+                for container_id, name in (("id-one", "one"), ("id-two", "two")):
+                    database.insert_docker_event({
+                        "event_key": f"{container_id}:start",
+                        "timestamp": int(time.time()),
+                        "event_time_nanoseconds": None,
+                        "event_type": "start",
+                        "container_id": container_id,
+                        "container_name": name,
+                        "actor_attributes_json": "{}",
+                    })
+                rows = database.get_docker_events(container_id="id-two")
+
+        self.assertEqual([row["container_id"] for row in rows], ["id-two"])
 
     def test_legacy_inspection_data_is_retained_and_labeled(self):
         with tempfile.TemporaryDirectory() as directory:

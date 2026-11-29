@@ -8,6 +8,8 @@ from pathlib import Path
 
 DB_PATH = Path("/mnt/mirror/serverwatch/data/serverwatch.db")
 METRICS_RETENTION_DAYS = 90
+DOCKER_EVENT_ATTRIBUTE_KEYS = frozenset({"name", "image", "exitCode", "signal"})
+DOCKER_EVENT_ATTRIBUTE_VALUE_LIMIT = 300
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,21 @@ def get_connection():
         raise
     finally:
         conn.close()
+
+
+def sanitize_docker_event_attributes(attributes):
+    """Keep only low-risk, bounded Docker event attributes."""
+    if not isinstance(attributes, dict):
+        return {}
+
+    sanitized = {}
+    for key in DOCKER_EVENT_ATTRIBUTE_KEYS:
+        value = attributes.get(key)
+        if isinstance(value, str):
+            sanitized[key] = value[:DOCKER_EVENT_ATTRIBUTE_VALUE_LIMIT]
+        elif isinstance(value, int) and not isinstance(value, bool):
+            sanitized[key] = str(value)
+    return sanitized
 
 
 def init_db():
@@ -460,25 +477,138 @@ def insert_insight(
         return cursor.lastrowid
 
 
-def get_container_history(hours=24, limit=500):
-    """Return stored Docker measurements for the requested period."""
+def get_container_history(
+    hours=24,
+    samples_per_container=12,
+    container_limit=20,
+):
+    """Return evenly spaced Docker samples across the requested period."""
     if not 1 <= hours <= METRICS_RETENTION_DAYS * 24:
         raise ValueError("Hours must be between 1 and 2160.")
+    if not 1 <= samples_per_container <= 5000:
+        raise ValueError("Sample limit must be between 1 and 5000.")
+    if not 1 <= container_limit <= 100:
+        raise ValueError("Container limit must be between 1 and 100.")
 
     cutoff = int(time.time()) - hours * 3600
 
     with get_connection() as conn:
         rows = conn.execute("""
+            WITH recent_containers AS (
+                SELECT container_id, MAX(timestamp) AS latest_timestamp
+                FROM container_metrics
+                WHERE timestamp >= ?
+                GROUP BY container_id
+                ORDER BY latest_timestamp DESC, container_id
+                LIMIT ?
+            ),
+            ranked_samples AS (
+                SELECT
+                    metrics.timestamp,
+                    metrics.container_id,
+                    metrics.container_name,
+                    metrics.image,
+                    metrics.status,
+                    metrics.health_status,
+                    metrics.cpu_percent,
+                    metrics.memory_usage_bytes,
+                    metrics.memory_limit_bytes,
+                    metrics.network_rx_bytes,
+                    metrics.network_tx_bytes,
+                    metrics.restart_count,
+                    metrics.started_at,
+                    metrics.exit_code,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY metrics.container_id
+                        ORDER BY metrics.timestamp, metrics.id
+                    ) AS sample_number,
+                    COUNT(*) OVER (
+                        PARTITION BY metrics.container_id
+                    ) AS sample_count
+                FROM container_metrics AS metrics
+                JOIN recent_containers
+                    ON recent_containers.container_id = metrics.container_id
+                WHERE metrics.timestamp >= ?
+            ),
+            bucketed_samples AS (
+                SELECT
+                    ranked_samples.*,
+                    CAST(
+                        (sample_number - 1) * ? / sample_count AS INTEGER
+                    ) AS sample_bucket
+                FROM ranked_samples
+            ),
+            selected_samples AS (
+                SELECT
+                    bucketed_samples.*,
+                    LAG(sample_bucket) OVER (
+                        PARTITION BY container_id
+                        ORDER BY sample_number
+                    ) AS previous_bucket
+                FROM bucketed_samples
+            )
             SELECT timestamp, container_id, container_name, image,
                    status, health_status, cpu_percent, memory_usage_bytes,
-                   memory_limit_bytes, restart_count, exit_code
-            FROM container_metrics
-            WHERE timestamp >= ?
-            ORDER BY timestamp DESC
-            LIMIT ?
-        """, (cutoff, limit)).fetchall()
+                   memory_limit_bytes, network_rx_bytes, network_tx_bytes,
+                   restart_count, started_at, exit_code
+            FROM selected_samples
+            WHERE sample_number = 1
+               OR sample_number = sample_count
+               OR sample_bucket != previous_bucket
+            ORDER BY timestamp, container_name, container_id
+        """, (cutoff, container_limit, cutoff, samples_per_container)).fetchall()
 
-        return [dict(row) for row in reversed(rows)]
+        return [dict(row) for row in rows]
+
+
+def insert_container_metrics(containers, sampled_at=None):
+    """Persist one timestamped Docker resource sample without changing schema."""
+    timestamp = int(time.time()) if sampled_at is None else int(sampled_at)
+    rows = [
+        {
+            "timestamp": timestamp,
+            "container_id": container.get("full_id") or container.get("id"),
+            "container_name": container.get("name") or "Unknown container",
+            "image": container.get("image"),
+            "status": container.get("status"),
+            "health_status": container.get("health_status"),
+            "cpu_percent": container.get("cpu_percent"),
+            "memory_usage_bytes": container.get("memory_usage_bytes"),
+            "memory_limit_bytes": container.get("memory_limit_bytes"),
+            "network_rx_bytes": container.get("network_received_bytes"),
+            "network_tx_bytes": container.get("network_transmitted_bytes"),
+            "restart_count": container.get("restart_count"),
+            "started_at": container.get("started_at"),
+            "exit_code": container.get("exit_code"),
+        }
+        for container in containers
+        if isinstance(container, dict)
+        and (container.get("full_id") or container.get("id"))
+    ]
+
+    cutoff = timestamp - METRICS_RETENTION_DAYS * 86400
+    with get_connection() as conn:
+        if rows:
+            conn.executemany("""
+                INSERT INTO container_metrics (
+                    timestamp, container_id, container_name, image,
+                    status, health_status, cpu_percent,
+                    memory_usage_bytes, memory_limit_bytes,
+                    network_rx_bytes, network_tx_bytes, restart_count,
+                    started_at, exit_code
+                )
+                VALUES (
+                    :timestamp, :container_id, :container_name, :image,
+                    :status, :health_status, :cpu_percent,
+                    :memory_usage_bytes, :memory_limit_bytes,
+                    :network_rx_bytes, :network_tx_bytes, :restart_count,
+                    :started_at, :exit_code
+                )
+            """, rows)
+        conn.execute(
+            "DELETE FROM container_metrics WHERE timestamp < ?",
+            (cutoff,),
+        )
 
 
 def get_events(hours=24, limit=50):
@@ -504,6 +634,20 @@ def get_events(hours=24, limit=50):
 
 def insert_docker_event(event):
     """Persist event-time Docker data without attributing later inspection state."""
+    event = dict(event)
+    try:
+        attributes = json.loads(event.get("actor_attributes_json") or "{}")
+    except json.JSONDecodeError:
+        logger.warning("Discarding invalid Docker event attributes JSON")
+        attributes = {}
+    attributes = sanitize_docker_event_attributes(attributes)
+    event["actor_attributes_json"] = json.dumps(
+        attributes,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    event["container_name"] = attributes.get("name")
+
     with get_connection() as conn:
         cursor = conn.execute("""
             INSERT OR IGNORE INTO docker_events (
@@ -518,36 +662,44 @@ def insert_docker_event(event):
         return cursor.rowcount == 1
 
 
-def get_docker_events(hours=24, limit=50):
+def get_docker_events(hours=24, limit=50, container_id=None):
     """Return recent Docker lifecycle events for AI context and API consumers."""
     if not 1 <= hours <= METRICS_RETENTION_DAYS * 24:
         raise ValueError("Hours must be between 1 and 2160.")
 
     cutoff = int(time.time()) - hours * 3600
+    query = """
+        SELECT timestamp, event_time_nanoseconds, event_type,
+               container_id, container_name, actor_attributes_json,
+               status, exit_code, restart_count, oom_killed,
+               started_at, finished_at, error_message
+        FROM docker_events
+        WHERE timestamp >= ?
+    """
+    params = [cutoff]
+    if container_id is not None:
+        query += " AND container_id = ?"
+        params.append(container_id)
+    query += " ORDER BY timestamp DESC, id DESC LIMIT ?"
+    params.append(limit)
 
     with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT timestamp, event_time_nanoseconds, event_type,
-                   container_id, container_name, actor_attributes_json,
-                   status, exit_code, restart_count, oom_killed,
-                   started_at, finished_at, error_message
-            FROM docker_events
-            WHERE timestamp >= ?
-            ORDER BY timestamp DESC, id DESC
-            LIMIT ?
-        """, (cutoff, limit)).fetchall()
+        rows = conn.execute(query, params).fetchall()
 
         events = []
         for row in rows:
             event = dict(row)
             attributes_json = event.pop("actor_attributes_json")
             try:
-                event["event_attributes"] = json.loads(attributes_json or "{}")
+                stored_attributes = json.loads(attributes_json or "{}")
             except json.JSONDecodeError:
                 logger.exception(
                     "Stored Docker event has invalid actor attributes JSON"
                 )
-                event["event_attributes"] = {}
+                stored_attributes = {}
+            event["event_attributes"] = sanitize_docker_event_attributes(
+                stored_attributes
+            )
             legacy_inspection = {
                 key: event.pop(key)
                 for key in (

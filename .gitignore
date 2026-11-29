@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 .env
 node_modules/
+.env.*
+!.env.example
 #database
 backend/data/
 *.db

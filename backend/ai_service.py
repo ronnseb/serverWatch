@@ -1,20 +1,57 @@
 """Local, read-only Ollama integration for ServerWatch."""
 
 import asyncio
+import ipaddress
 import json
 import logging
+import os
 import time
 from typing import Literal
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, StrictStr, ValidationError, field_validator
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator
 
 
-OLLAMA_BASE_URL = "http://127.0.0.1:11434"
-OLLAMA_MODEL = "qwen2.5:3b"
+def _configured_ollama_base_url():
+    base_url = os.environ.get(
+        "OLLAMA_BASE_URL",
+        "http://127.0.0.1:11434",
+    ).strip().rstrip("/")
+    parsed = urlsplit(base_url)
+    try:
+        parsed.port
+    except ValueError as error:
+        raise RuntimeError("OLLAMA_BASE_URL contains an invalid port.") from error
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise RuntimeError(
+            "OLLAMA_BASE_URL must be an HTTP(S) URL without embedded credentials."
+        )
+    try:
+        host_is_loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        host_is_loopback = parsed.hostname.casefold().rstrip(".") == "localhost"
+    if parsed.scheme == "http" and not host_is_loopback:
+        raise RuntimeError(
+            "Non-loopback Ollama endpoints must use HTTPS."
+        )
+    return base_url
+
+
+OLLAMA_BASE_URL = _configured_ollama_base_url()
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b").strip()
+if not OLLAMA_MODEL:
+    raise RuntimeError("OLLAMA_MODEL must not be empty.")
 OLLAMA_TIMEOUT_SECONDS = 180
 OLLAMA_STATUS_TIMEOUT_SECONDS = 3
+OLLAMA_LOCK_TIMEOUT_SECONDS = 30
 MAX_CONTEXT_TOKENS = 4096
 MAX_RESPONSE_TOKENS = 512
 OLLAMA_KEEP_ALIVE = "10m"
@@ -31,8 +68,10 @@ SYSTEM_PROMPT = (
     "trends, Docker states, and practical troubleshooting steps. You are "
     "read-only: never claim to have executed commands, changed configuration, "
     "restarted containers, or fixed anything. You have no ability to run tools "
-    "or commands. Docker stop events indicate an observed state change only; "
-    "never infer who initiated one or claim a person manually stopped a container. "
+    "or commands. Docker lifecycle events are Docker daemon observations, not "
+    "ServerWatch actions; this service exposes no Docker management actions. "
+    "Docker stop events indicate an observed state change only; never infer who "
+    "initiated one or claim a person manually stopped a container. "
     "Docker event timestamps and actor attributes are event-time data. Any "
     "legacy_post_event_inspection is from a later inspection and must not be "
     "treated as the container state at event time. Docker event history only "
@@ -52,6 +91,8 @@ _inference_lock = asyncio.Lock()
 
 
 class AnalysisResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     title: StrictStr = Field(min_length=1, max_length=160)
     explanation: StrictStr = Field(min_length=1, max_length=6000)
     recommendation: StrictStr = Field(min_length=1, max_length=2000)
@@ -78,33 +119,45 @@ class OllamaResponseError(OllamaError):
     """Ollama returned an invalid or unsuccessful response."""
 
 
-def _request_json(path, payload=None, timeout=OLLAMA_STATUS_TIMEOUT_SECONDS):
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = Request(
-        f"{OLLAMA_BASE_URL}{path}",
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="GET" if payload is None else "POST",
+def _new_client(timeout):
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout, connect=min(timeout, 5)),
+        follow_redirects=False,
     )
 
+
+async def _request_json(path, payload=None, timeout=OLLAMA_STATUS_TIMEOUT_SECONDS):
     try:
-        with urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as error:
-        raise OllamaResponseError(
-            f"Ollama returned HTTP {error.code}."
+        async with _new_client(timeout) as client:
+            if payload is None:
+                response = await client.get(f"{OLLAMA_BASE_URL}{path}")
+            else:
+                response = await client.post(
+                    f"{OLLAMA_BASE_URL}{path}",
+                    json=payload,
+                )
+    except httpx.TimeoutException as error:
+        raise OllamaUnavailable("The local Ollama request timed out.") from error
+    except httpx.RequestError as error:
+        raise OllamaUnavailable(
+            "Unable to connect to the configured Ollama service."
         ) from error
-    except (TimeoutError, URLError) as error:
-        raise OllamaUnavailable("Unable to connect to the local Ollama service.") from error
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+
+    if response.is_error:
+        raise OllamaResponseError(f"Ollama returned HTTP {response.status_code}.")
+    try:
+        body = response.json()
+    except ValueError as error:
         raise OllamaResponseError("Ollama returned invalid JSON.") from error
+    if not isinstance(body, dict):
+        raise OllamaResponseError("Ollama returned an invalid JSON object.")
+    return body
 
 
 async def get_status():
     """Check local Ollama reachability and whether the configured model exists."""
     try:
-        response = await asyncio.to_thread(
-            _request_json,
+        response = await _request_json(
             "/api/tags",
             timeout=OLLAMA_STATUS_TIMEOUT_SECONDS,
         )
@@ -153,21 +206,30 @@ async def _generate(user_prompt, response_format=None):
         payload["format"] = response_format
 
     lock_started = time.perf_counter()
-    await _inference_lock.acquire()
+    try:
+        await asyncio.wait_for(
+            _inference_lock.acquire(),
+            timeout=OLLAMA_LOCK_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as error:
+        raise OllamaUnavailable(
+            "Another Ollama request is still in progress."
+        ) from error
     lock_wait_seconds = time.perf_counter() - lock_started
     request_started = time.perf_counter()
     response = {}
     try:
-        try:
-            response = await asyncio.to_thread(
-                _request_json,
+        async with asyncio.timeout(OLLAMA_TIMEOUT_SECONDS):
+            response = await _request_json(
                 "/api/chat",
                 payload,
                 OLLAMA_TIMEOUT_SECONDS,
             )
-        except OllamaError as error:
-            logger.exception("Ollama inference request failed: %s", error)
-            raise
+    except TimeoutError as error:
+        raise OllamaUnavailable("The Ollama request exceeded its time limit.") from error
+    except OllamaError as error:
+        logger.warning("Ollama inference request failed: %s", error)
+        raise
     finally:
         inference_seconds = time.perf_counter() - request_started
         server_timings = response if isinstance(response, dict) else {}
@@ -201,18 +263,135 @@ async def _generate(user_prompt, response_format=None):
     return message.strip()
 
 
-async def answer_question(question, server_context):
-    """Answer a question using the provided current and historical telemetry."""
-    prompt = (
+def _answer_prompt(question, server_context):
+    return (
         "Answer the user's question using the following ServerWatch telemetry. "
         "State when information is unavailable and avoid treating absent values "
         "as zero. For Docker events, acknowledge the supplied collection window "
-        "and possible gaps; do not infer missing events or event-time state from "
-        "later inspections.\n\n"
+        "and possible gaps; treat events as Docker daemon observations, not "
+        "ServerWatch actions. Do not infer missing events or event-time state "
+        "from later inspections.\n\n"
         f"ServerWatch telemetry (JSON):\n{json.dumps(server_context, separators=(',', ':'))}"
         f"\n\nUser question:\n{question}"
     )
+
+
+async def answer_question(question, server_context):
+    """Answer a question using the provided current and historical telemetry."""
+    prompt = _answer_prompt(question, server_context)
     return await _generate(prompt)
+
+
+async def stream_answer_question(question, server_context):
+    """Yield assistant text as Ollama generates it."""
+    prompt = _answer_prompt(question, server_context)
+    payload = {
+        "model": OLLAMA_MODEL,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "stream": True,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        "options": {
+            "num_ctx": MAX_CONTEXT_TOKENS,
+            "num_predict": MAX_RESPONSE_TOKENS,
+            "temperature": 0.2,
+        },
+    }
+
+    lock_started = time.perf_counter()
+    try:
+        await asyncio.wait_for(
+            _inference_lock.acquire(),
+            timeout=OLLAMA_LOCK_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as error:
+        raise OllamaUnavailable(
+            "Another Ollama request is still in progress."
+        ) from error
+    lock_wait_seconds = time.perf_counter() - lock_started
+    request_started = time.perf_counter()
+    response_started = False
+    server_timings = {}
+    try:
+        async with asyncio.timeout(OLLAMA_TIMEOUT_SECONDS):
+            async with _new_client(OLLAMA_TIMEOUT_SECONDS) as client:
+                async with client.stream(
+                    "POST",
+                    f"{OLLAMA_BASE_URL}/api/chat",
+                    json=payload,
+                ) as response:
+                    if response.is_error:
+                        raise OllamaResponseError(
+                            f"Ollama returned HTTP {response.status_code}."
+                        )
+
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except json.JSONDecodeError as error:
+                            raise OllamaResponseError(
+                                "Ollama returned invalid streaming data."
+                            ) from error
+
+                        if not isinstance(chunk, dict):
+                            raise OllamaResponseError(
+                                "Ollama returned invalid streaming data."
+                            )
+                        if chunk.get("error"):
+                            raise OllamaResponseError(
+                                "Ollama returned an error during streaming."
+                            )
+
+                        message = chunk.get("message") or {}
+                        if not isinstance(message, dict):
+                            raise OllamaResponseError(
+                                "Ollama returned invalid streaming data."
+                            )
+                        content = message.get("content", "")
+                        if not isinstance(content, str):
+                            raise OllamaResponseError(
+                                "Ollama returned invalid streaming data."
+                            )
+                        if content:
+                            response_started = True
+                            yield content
+
+                        if chunk.get("done") is True:
+                            server_timings = chunk
+                            break
+
+        if not response_started:
+            raise OllamaResponseError("Ollama returned an empty assistant response.")
+        if not server_timings:
+            raise OllamaUnavailable("Ollama ended the response before completion.")
+    except TimeoutError as error:
+        raise OllamaUnavailable("The Ollama stream exceeded its time limit.") from error
+    except httpx.TimeoutException as error:
+        raise OllamaUnavailable("The Ollama stream timed out.") from error
+    except httpx.RequestError as error:
+        raise OllamaUnavailable(
+            "Unable to connect to the configured Ollama service."
+        ) from error
+    finally:
+        inference_seconds = time.perf_counter() - request_started
+        logger.info(
+            "Ollama stream timing model=%s lock_wait=%.3fs request=%.3fs "
+            "server_total=%.3fs model_load=%.3fs generation=%.3fs "
+            "prompt_tokens=%s generated_tokens=%s",
+            OLLAMA_MODEL,
+            lock_wait_seconds,
+            inference_seconds,
+            (server_timings.get("total_duration") or 0) / 1_000_000_000,
+            (server_timings.get("load_duration") or 0) / 1_000_000_000,
+            (server_timings.get("eval_duration") or 0) / 1_000_000_000,
+            server_timings.get("prompt_eval_count"),
+            server_timings.get("eval_count"),
+        )
+        _inference_lock.release()
 
 
 async def generate_analysis(server_context):
@@ -223,9 +402,10 @@ async def generate_analysis(server_context):
         "severity. severity must be one of info, warning, critical. Do not "
         "include markdown fences. The explanation must distinguish observed "
         "facts from possible causes. Mention missing measurements as unavailable "
-        "and do not invent facts. For Docker events, explicitly respect the "
-        "collection start time and possible gaps, and do not treat later "
-        "inspection state as event-time evidence.\n\n"
+        "and do not invent facts. Treat Docker lifecycle events as Docker daemon "
+        "observations, not ServerWatch actions. Explicitly respect the collection "
+        "start time and possible gaps, and do not treat later inspection state as "
+        "event-time evidence.\n\n"
         f"ServerWatch telemetry (JSON):\n{json.dumps(server_context, separators=(',', ':'))}"
     )
     for attempt in range(2):
