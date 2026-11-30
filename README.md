@@ -40,6 +40,8 @@ ServerWatch is read-only and does not provide Docker start, stop or restart cont
 - Analysis of system metrics, history and Docker information.
 - Saved monitoring insights.
 
+<img width="1746" height="715" alt="image" src="https://github.com/user-attachments/assets/2b3e8d91-2221-4e40-bd93-5c7a2173c89e" />
+
 ## My server
 
 My server runs Debian Linux and hosts several services:
