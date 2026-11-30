@@ -1139,11 +1139,11 @@ function App() {
                 </div>
                 <div className="trend-row">
                   <span>RAM</span>
-                  <Trend history={history.ram} accent="#9da6a5" />
+                  <Trend history={history.ram} accent="#c39b57" />
                 </div>
                 <div className="trend-row">
                   <span>Disk</span>
-                  <Trend history={history.disk} accent="#777f82" />
+                  <Trend history={history.disk} accent="#c39b57" />
                 </div>
               </div>
             </section>

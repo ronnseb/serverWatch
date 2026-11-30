@@ -103,7 +103,6 @@ def _parse_memory_info(output):
     for block in output.split("Handle "):
         if "No Module Installed" in block:
             continue
-        configured_speed = None
         reported_speed = None
         for line in block.splitlines():
             key, separator, value = line.partition(":")
@@ -113,17 +112,14 @@ def _parse_memory_info(output):
             value = value.strip()
             if key == "type" and value.lower() not in {"unknown", "other", "none"}:
                 memory_types.add(value)
-            if key in {"speed", "configured memory speed"}:
+            if key == "speed":
                 match = re.search(r"\b([1-9]\d*)\s*(MT/s|MHz)\b", value, re.IGNORECASE)
                 if match:
                     speed = f"{match.group(1)} {match.group(2)}"
-                    if key == "configured memory speed":
-                        configured_speed = speed
-                    elif reported_speed is None:
+                    if reported_speed is None:
                         reported_speed = speed
-        speed = configured_speed or reported_speed
-        if speed:
-            memory_speeds.add(speed)
+        if reported_speed:
+            memory_speeds.add(reported_speed)
 
     return (
         ", ".join(sorted(memory_types)) or None,
@@ -138,7 +134,7 @@ def _memory_hardware_info():
         return None, None
     try:
         result = subprocess.run(
-            [executable, "--type", "memory"],
+            ["/usr/bin/sudo", "-n", executable, "--type", "memory"],
             check=True,
             capture_output=True,
             text=True,
