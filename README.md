@@ -29,7 +29,7 @@ I built ServerWatch to make managing my server easier while learning more about 
 - Expandable container details.
 - Docker lifecycle events and historical data.
   
-<img width="1737" height="951" alt="image" src="https://github.com/user-attachments/assets/eeda2bc7-cf64-4997-b7cf-3eaeef5a09b6" />
+<img width="1736" height="951" alt="image" src="https://github.com/user-attachments/assets/eeda2bc7-cf64-4997-b7cf-3eaeef5a09b6" />
 
 
 ServerWatch is read-only and does not provide Docker start, stop or restart controls.
