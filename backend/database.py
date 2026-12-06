@@ -632,6 +632,102 @@ def get_events(hours=24, limit=50):
         return [dict(row) for row in rows]
 
 
+def get_incident_records():
+    """Return all monitoring and Docker events in one consistent shape."""
+    with get_connection() as conn:
+        monitoring_rows = conn.execute("""
+            SELECT id, timestamp, resolved_timestamp, event_type, severity,
+                   title, description, source, container_id, metric_name,
+                   metric_value, threshold_value, resolved
+            FROM events
+            ORDER BY timestamp DESC, id DESC
+        """).fetchall()
+        # Legacy state fields may describe a later inspection, not event time.
+        docker_rows = conn.execute("""
+            SELECT id, timestamp, event_type, container_id, container_name,
+                   actor_attributes_json
+            FROM docker_events
+            ORDER BY timestamp DESC, id DESC
+        """).fetchall()
+
+    incidents = []
+    for row in monitoring_rows:
+        event = dict(row)
+        incidents.append({
+            "source": "monitoring",
+            "record_id": event["id"],
+            "timestamp": event["timestamp"],
+            "resolved_timestamp": event["resolved_timestamp"],
+            "event_type": event["event_type"],
+            "summary": event["title"],
+            "description": event["description"],
+            "severity": event["severity"],
+            "origin": event["source"],
+            "container_id": event["container_id"],
+            "metric_name": event["metric_name"],
+            "metric_value": event["metric_value"],
+            "threshold_value": event["threshold_value"],
+            "resolved": (
+                bool(event["resolved"]) if event["resolved"] is not None else None
+            ),
+        })
+
+    for row in docker_rows:
+        event = dict(row)
+        try:
+            attributes = json.loads(event["actor_attributes_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            logger.warning(
+                "Ignoring invalid Docker event attributes for event id=%s",
+                event["id"],
+            )
+            attributes = {}
+        attributes = sanitize_docker_event_attributes(attributes)
+        container_name = event["container_name"] or attributes.get("name")
+        attributes.pop("name", None)
+        incidents.append({
+            "source": "docker",
+            "record_id": event["id"],
+            "timestamp": event["timestamp"],
+            "resolved_timestamp": None,
+            "event_type": event["event_type"],
+            "summary": None,
+            "description": None,
+            "severity": None,
+            "origin": None,
+            "container_name": container_name,
+            "container_id": event["container_id"],
+            "metric_name": None,
+            "metric_value": None,
+            "threshold_value": None,
+            "resolved": None,
+            "event_details": attributes,
+        })
+
+    return sorted(
+        incidents,
+        key=lambda incident: incident["timestamp"] or 0,
+        reverse=True,
+    )
+
+
+def count_incidents():
+    """Count stored real incidents by source and combined."""
+    with get_connection() as conn:
+        monitoring_count = conn.execute(
+            "SELECT COUNT(*) FROM events"
+        ).fetchone()[0]
+        docker_count = conn.execute(
+            "SELECT COUNT(*) FROM docker_events"
+        ).fetchone()[0]
+
+    return {
+        "monitoring": monitoring_count,
+        "docker": docker_count,
+        "total": monitoring_count + docker_count,
+    }
+
+
 def insert_docker_event(event):
     """Persist event-time Docker data without attributing later inspection state."""
     event = dict(event)
