@@ -440,12 +440,24 @@ class IncidentContextTests(unittest.TestCase):
         self.assertIn("A prior CPU spike was observed.", prompt)
         self.assertIn("under 100 words", prompt)
         self.assertIn("What cannot be determined:", prompt)
-        self.assertIn("not causal evidence", prompt)
         self.assertIn(
-            "Do not repeat details or add lists of possible causes.\n\n"
-            "Current ServerWatch telemetry",
+            "A Docker stop or die event records a lifecycle change, not its cause.",
             prompt,
         )
+        self.assertIn(
+            "Otherwise write exactly: 'Cause unknown from available data.'",
+            prompt,
+        )
+        self.assertIn(
+            "Prioritize completing all three sentences over including extra "
+            "details.",
+            prompt,
+        )
+        self.assertIn(
+            "Do not include hypothetical causes or lists.",
+            prompt,
+        )
+        self.assertIn("Current ServerWatch telemetry (JSON):", prompt)
         self.assertEqual(
             generate.await_args.kwargs["max_response_tokens"],
             ai_service.MAX_ANSWER_TOKENS,
