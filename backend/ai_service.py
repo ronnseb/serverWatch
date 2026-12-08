@@ -309,7 +309,7 @@ async def _generate(
             "Ollama timing model=%s lock_wait=%.3fs request=%.3fs "
             "server_total=%.3fs model_load=%.3fs prompt_eval=%.3fs "
             "generation=%.3fs prompt_bytes=%d approx_prompt_tokens=%d "
-            "prompt_tokens=%s generated_tokens=%s",
+            "prompt_tokens=%s generated_tokens=%s done_reason=%s",
             OLLAMA_MODEL,
             lock_wait_seconds,
             inference_seconds,
@@ -321,6 +321,7 @@ async def _generate(
             prompt_size_bytes // 4,
             server_timings.get("prompt_eval_count"),
             server_timings.get("eval_count"),
+            server_timings.get("done_reason"),
         )
         _inference_lock.release()
 
