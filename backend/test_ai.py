@@ -19,6 +19,16 @@ import main
 
 
 class OllamaServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.retrieve_incident_context = AsyncMock(return_value=[])
+        self.incident_context_patch = patch.object(
+            ai_service,
+            "_retrieve_incident_context",
+            new=self.retrieve_incident_context,
+        )
+        self.incident_context_patch.start()
+        self.addCleanup(self.incident_context_patch.stop)
+
     def test_remote_plain_http_ollama_endpoint_is_rejected(self):
         with patch.dict(
             os.environ,
@@ -108,6 +118,12 @@ class OllamaServiceTests(unittest.TestCase):
             b'{"message":{"content":"there."},"done":false}\n',
             b'{"done":true,"eval_count":2}\n',
         ])
+        incident_context = [{
+            "source": "docker",
+            "record_id": 12,
+            "text": "A previous container exit was observed.",
+        }]
+        self.retrieve_incident_context.return_value = incident_context
         requests = []
         transport = httpx.MockTransport(
             lambda request: (
@@ -137,6 +153,10 @@ class OllamaServiceTests(unittest.TestCase):
 
         payload = json.loads(requests[0].content)
         self.assertTrue(payload["stream"])
+        self.assertIn(
+            incident_context[0]["text"],
+            payload["messages"][1]["content"],
+        )
         self.assertEqual(tokens, ["Hello ", "there."])
         self.assertTrue(fake_stream.closed)
 
@@ -318,6 +338,79 @@ class OllamaServiceTests(unittest.TestCase):
                 '"recommendation":"Continue monitoring.","severity":"info",'
                 '"unrequested":"value"}'
             )
+
+
+class IncidentContextTests(unittest.TestCase):
+    def test_retrieval_runs_in_worker_and_returns_bounded_incident_fields(self):
+        retrieval_thread = []
+        incident_text = "x" * 1300
+
+        def retrieve(question, top_k):
+            retrieval_thread.append(threading.current_thread())
+            self.assertEqual(question, "Why did the service stop?")
+            self.assertEqual(top_k, 3)
+            return [{
+                "source": "docker",
+                "record_id": 12,
+                "text": incident_text,
+                "similarity": 0.9,
+            }]
+
+        with patch("retrieval.retrieve_similar_chunks", side_effect=retrieve):
+            result = asyncio.run(
+                ai_service._retrieve_incident_context("Why did the service stop?")
+            )
+
+        self.assertIsNot(retrieval_thread[0], threading.current_thread())
+        self.assertEqual(
+            result,
+            [{
+                "source": "docker",
+                "record_id": 12,
+                "text": incident_text[:1200],
+            }],
+        )
+
+    def test_retrieval_failure_is_logged_and_returns_empty_context(self):
+        with (
+            patch(
+                "retrieval.retrieve_similar_chunks",
+                side_effect=RuntimeError("retrieval unavailable"),
+            ),
+            self.assertLogs(ai_service.logger, level="ERROR"),
+        ):
+            result = asyncio.run(
+                ai_service._retrieve_incident_context("Why did the service stop?")
+            )
+
+        self.assertEqual(result, [])
+
+    def test_answer_question_includes_current_and_historical_context(self):
+        incident_context = [{
+            "source": "monitoring",
+            "record_id": 4,
+            "text": "A prior CPU spike was observed.",
+        }]
+        with (
+            patch.object(
+                ai_service,
+                "_retrieve_incident_context",
+                new=AsyncMock(return_value=incident_context),
+            ) as retrieve,
+            patch.object(
+                ai_service,
+                "_generate",
+                new=AsyncMock(return_value="answer"),
+            ) as generate,
+        ):
+            result = asyncio.run(
+                ai_service.answer_question("Why was CPU high?", {"cpu": 92})
+            )
+
+        self.assertEqual(result, "answer")
+        retrieve.assert_awaited_once_with("Why was CPU high?")
+        self.assertIn('"cpu":92', generate.await_args.args[0])
+        self.assertIn("A prior CPU spike was observed.", generate.await_args.args[0])
 
 
 class DockerEventCollectorTests(unittest.TestCase):
