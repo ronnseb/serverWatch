@@ -282,6 +282,7 @@ def _answer_prompt(question, server_context, incident_context=None):
 
 
 async def _retrieve_incident_context(question):
+    """Retrieve relevant historical incidents without blocking the event loop."""
     try:
         from retrieval import retrieve_similar_chunks
 
