@@ -100,6 +100,35 @@ class OllamaServiceTests(unittest.TestCase):
             with self.assertRaises(ai_service.OllamaUnavailable):
                 asyncio.run(request())
 
+    def test_http_errors_log_ollama_error_detail(self):
+        transport = httpx.MockTransport(
+            lambda _request: httpx.Response(
+                400,
+                json={"error": "structured output schema is unsupported"},
+            )
+        )
+
+        async def request():
+            return await ai_service._request_json(
+                "/api/chat",
+                {"format": ai_service.ANSWER_RESPONSE_SCHEMA},
+            )
+
+        with patch.object(
+            ai_service,
+            "_new_client",
+            side_effect=lambda timeout: httpx.AsyncClient(
+                transport=transport,
+                timeout=timeout,
+            ),
+        ):
+            with self.assertLogs(ai_service.logger, level="WARNING") as logs:
+                with self.assertRaises(ai_service.OllamaResponseError):
+                    asyncio.run(request())
+
+        self.assertIn("HTTP 400", logs.output[0])
+        self.assertIn("structured output schema is unsupported", logs.output[0])
+
     def test_chat_stream_yields_ollama_tokens_and_requests_streaming(self):
         class FakeStream(httpx.AsyncByteStream):
             def __init__(self, chunks):

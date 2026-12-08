@@ -190,6 +190,28 @@ async def _request_json(path, payload=None, timeout=OLLAMA_STATUS_TIMEOUT_SECOND
         ) from error
 
     if response.is_error:
+        try:
+            error_body = response.json()
+        except ValueError:
+            error_body = None
+        error_detail = (
+            error_body.get("error")
+            if isinstance(error_body, dict)
+            else None
+        )
+        if isinstance(error_detail, str):
+            logger.warning(
+                "Ollama request %s failed with HTTP %d: %s",
+                path,
+                response.status_code,
+                error_detail[:500],
+            )
+        else:
+            logger.warning(
+                "Ollama request %s failed with HTTP %d.",
+                path,
+                response.status_code,
+            )
         raise OllamaResponseError(f"Ollama returned HTTP {response.status_code}.")
     try:
         body = response.json()
