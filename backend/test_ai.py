@@ -153,6 +153,10 @@ class OllamaServiceTests(unittest.TestCase):
 
         payload = json.loads(requests[0].content)
         self.assertTrue(payload["stream"])
+        self.assertEqual(
+            payload["options"]["num_predict"],
+            ai_service.MAX_ANSWER_TOKENS,
+        )
         self.assertIn(
             incident_context[0]["text"],
             payload["messages"][1]["content"],
@@ -299,6 +303,10 @@ class OllamaServiceTests(unittest.TestCase):
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["model"], "qwen2.5:3b")
         self.assertEqual(payload["options"]["num_ctx"], 4096)
+        self.assertEqual(
+            payload["options"]["num_predict"],
+            ai_service.MAX_RESPONSE_TOKENS,
+        )
         self.assertEqual(payload["keep_alive"], "10m")
 
     def test_analysis_retries_invalid_json_schema_once(self):
@@ -343,7 +351,16 @@ class OllamaServiceTests(unittest.TestCase):
 class IncidentContextTests(unittest.TestCase):
     def test_retrieval_runs_in_worker_and_returns_bounded_incident_fields(self):
         retrieval_thread = []
-        incident_text = "x" * 1300
+        description = "x" * 1300
+        incident_text = "\n".join([
+            "Time: 2025-01-01T00:00:00Z",
+            "Event: die",
+            "Severity: warning",
+            "Container: worker (container-id)",
+            "Metric: cpu_percent=91.0 (threshold 85.0)",
+            f"Description: {description}",
+            "Event details: image=worker:latest",
+        ])
 
         def retrieve(question, top_k):
             retrieval_thread.append(threading.current_thread())
@@ -367,9 +384,18 @@ class IncidentContextTests(unittest.TestCase):
             [{
                 "source": "docker",
                 "record_id": 12,
-                "text": incident_text[:1200],
+                "text": "\n".join([
+                    "Time: 2025-01-01T00:00:00Z",
+                    "Event: die",
+                    "Severity: warning",
+                    "Container: worker (container-id)",
+                    "Metric: cpu_percent=91.0 (threshold 85.0)",
+                    f"Description: {description[:300]}",
+                ]),
             }],
         )
+        self.assertNotIn("image=worker:latest", result[0]["text"])
+        self.assertLessEqual(len(result[0]["text"]), 1200)
 
     def test_retrieval_failure_is_logged_and_returns_empty_context(self):
         with (
@@ -409,8 +435,21 @@ class IncidentContextTests(unittest.TestCase):
 
         self.assertEqual(result, "answer")
         retrieve.assert_awaited_once_with("Why was CPU high?")
-        self.assertIn('"cpu":92', generate.await_args.args[0])
-        self.assertIn("A prior CPU spike was observed.", generate.await_args.args[0])
+        prompt = generate.await_args.args[0]
+        self.assertIn('"cpu":92', prompt)
+        self.assertIn("A prior CPU spike was observed.", prompt)
+        self.assertIn("under 100 words", prompt)
+        self.assertIn("What cannot be determined:", prompt)
+        self.assertIn("not causal evidence", prompt)
+        self.assertIn(
+            "Do not repeat details or add lists of possible causes.\n\n"
+            "Current ServerWatch telemetry",
+            prompt,
+        )
+        self.assertEqual(
+            generate.await_args.kwargs["max_response_tokens"],
+            ai_service.MAX_ANSWER_TOKENS,
+        )
 
 
 class DockerEventCollectorTests(unittest.TestCase):
