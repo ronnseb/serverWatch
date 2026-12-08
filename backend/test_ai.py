@@ -113,9 +113,24 @@ class OllamaServiceTests(unittest.TestCase):
             async def aclose(self):
                 self.closed = True
 
+        answer_json = json.dumps({
+            "recorded_facts": "Docker recorded a stop for worker.",
+            "unknowns": "Cause unknown from available data.",
+            "next_step": "Review logs from before the stop.",
+        })
         fake_stream = FakeStream([
-            b'{"message":{"content":"Hello "},"done":false}\n',
-            b'{"message":{"content":"there."},"done":false}\n',
+            (
+                json.dumps({
+                    "message": {"content": answer_json[:45]},
+                    "done": False,
+                }) + "\n"
+            ).encode(),
+            (
+                json.dumps({
+                    "message": {"content": answer_json[45:]},
+                    "done": False,
+                }) + "\n"
+            ).encode(),
             b'{"done":true,"eval_count":2}\n',
         ])
         incident_context = [{
@@ -157,20 +172,37 @@ class OllamaServiceTests(unittest.TestCase):
             payload["options"]["num_predict"],
             ai_service.MAX_ANSWER_TOKENS,
         )
+        self.assertEqual(payload["format"], ai_service.ANSWER_RESPONSE_SCHEMA)
         self.assertIn(
             incident_context[0]["text"],
             payload["messages"][1]["content"],
         )
-        self.assertEqual(tokens, ["Hello ", "there."])
+        self.assertEqual(
+            tokens,
+            [
+                "Recorded facts: Docker recorded a stop for worker.\n"
+                "What cannot be determined: Cause unknown from available data.\n"
+                "Next step: Review logs from before the stop."
+            ],
+        )
         self.assertTrue(fake_stream.closed)
 
     def test_chat_stream_cancellation_closes_response_and_releases_lock(self):
         class HangingStream(httpx.AsyncByteStream):
             def __init__(self):
                 self.closed = False
+                self.chunk_read = asyncio.Event()
 
             async def __aiter__(self):
-                yield b'{"message":{"content":"partial"},"done":false}\n'
+                self.chunk_read.set()
+                yield (
+                    json.dumps({
+                        "message": {
+                            "content": '{"recorded_facts":"partial",',
+                        },
+                        "done": False,
+                    }) + "\n"
+                ).encode()
                 await asyncio.Event().wait()
 
             async def aclose(self):
@@ -182,11 +214,19 @@ class OllamaServiceTests(unittest.TestCase):
             lambda _request: httpx.Response(200, stream=fake_stream)
         )
 
-        async def cancel_after_first_token():
-            stream = ai_service.stream_answer_question("question", {})
-            token = await anext(stream)
-            await stream.aclose()
-            return token
+        emitted = []
+
+        async def consume_until_cancelled():
+            async for answer in ai_service.stream_answer_question("question", {}):
+                emitted.append(answer)
+
+        async def cancel_after_first_chunk():
+            task = asyncio.create_task(consume_until_cancelled())
+            await fake_stream.chunk_read.wait()
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
         with patch.object(
             ai_service,
@@ -196,9 +236,9 @@ class OllamaServiceTests(unittest.TestCase):
                 timeout=timeout,
             ),
         ):
-            token = asyncio.run(cancel_after_first_token())
+            asyncio.run(cancel_after_first_chunk())
 
-        self.assertEqual(token, "partial")
+        self.assertEqual(emitted, [])
         self.assertTrue(fake_stream.closed)
         self.assertTrue(fake_stream.lock_was_held_on_close)
         self.assertFalse(ai_service._inference_lock.locked())
@@ -263,11 +303,10 @@ class OllamaServiceTests(unittest.TestCase):
         )
 
         async def consume():
-            stream = ai_service.stream_answer_question("question", {})
-            first_token = await anext(stream)
-            with self.assertRaises(ai_service.OllamaResponseError):
-                await anext(stream)
-            return first_token
+            return [
+                token
+                async for token in ai_service.stream_answer_question("question", {})
+            ]
 
         with patch.object(
             ai_service,
@@ -277,9 +316,9 @@ class OllamaServiceTests(unittest.TestCase):
                 timeout=timeout,
             ),
         ):
-            first_token = asyncio.run(consume())
+            with self.assertRaises(ai_service.OllamaResponseError):
+                asyncio.run(consume())
 
-        self.assertEqual(first_token, "partial")
         self.assertTrue(fake_stream.closed)
         self.assertFalse(ai_service._inference_lock.locked())
 
@@ -417,6 +456,11 @@ class IncidentContextTests(unittest.TestCase):
             "record_id": 4,
             "text": "A prior CPU spike was observed.",
         }]
+        answer_json = json.dumps({
+            "recorded_facts": "CPU usage was recorded at 92 percent.",
+            "unknowns": "Cause unknown from available data.",
+            "next_step": "Review the surrounding system logs.",
+        })
         with (
             patch.object(
                 ai_service,
@@ -426,42 +470,99 @@ class IncidentContextTests(unittest.TestCase):
             patch.object(
                 ai_service,
                 "_generate",
-                new=AsyncMock(return_value="answer"),
+                new=AsyncMock(return_value=answer_json),
             ) as generate,
         ):
             result = asyncio.run(
                 ai_service.answer_question("Why was CPU high?", {"cpu": 92})
             )
 
-        self.assertEqual(result, "answer")
+        self.assertEqual(
+            result,
+            "Recorded facts: CPU usage was recorded at 92 percent.\n"
+            "What cannot be determined: Cause unknown from available data.\n"
+            "Next step: Review the surrounding system logs.",
+        )
         retrieve.assert_awaited_once_with("Why was CPU high?")
         prompt = generate.await_args.args[0]
         self.assertIn('"cpu":92', prompt)
         self.assertIn("A prior CPU spike was observed.", prompt)
         self.assertIn("under 100 words", prompt)
-        self.assertIn("What cannot be determined:", prompt)
+        self.assertIn(
+            "exactly recorded_facts, unknowns, and next_step",
+            prompt,
+        )
         self.assertIn(
             "A Docker stop or die event records a lifecycle change, not its cause.",
             prompt,
         )
         self.assertIn(
-            "Otherwise write exactly: 'Cause unknown from available data.'",
+            "Otherwise put exactly 'Cause unknown from available data.' in unknowns.",
             prompt,
         )
         self.assertIn(
-            "Prioritize completing all three sentences over including extra "
-            "details.",
+            "prioritize finishing all three sentences over extra details.",
             prompt,
         )
-        self.assertIn(
-            "Do not include hypothetical causes or lists.",
-            prompt,
-        )
+        self.assertIn("Do not list hypothetical causes.", prompt)
         self.assertIn("Current ServerWatch telemetry (JSON):", prompt)
+        self.assertEqual(
+            set(generate.await_args.kwargs["response_format"]["properties"]),
+            {"recorded_facts", "unknowns", "next_step"},
+        )
+        self.assertEqual(
+            generate.await_args.kwargs["response_format"]["required"],
+            ["recorded_facts", "unknowns", "next_step"],
+        )
         self.assertEqual(
             generate.await_args.kwargs["max_response_tokens"],
             ai_service.MAX_ANSWER_TOKENS,
         )
+
+    def test_answer_question_rejects_invalid_structured_output(self):
+        invalid_responses = [
+            "not JSON",
+            json.dumps({
+                "recorded_facts": "A stop event was recorded.",
+                "unknowns": "Cause unknown from available data.",
+                "next_step": "Review logs.",
+                "possible_causes": ["memory pressure"],
+            }),
+            json.dumps({
+                "recorded_facts": "A stop event was recorded.",
+                "unknowns": "Cause unknown from available data.",
+                "next_step": "Review logs before the",
+            }),
+        ]
+        for response in invalid_responses:
+            with self.subTest(response=response):
+                with (
+                    patch.object(
+                        ai_service,
+                        "_retrieve_incident_context",
+                        new=AsyncMock(return_value=[]),
+                    ),
+                    patch.object(
+                        ai_service,
+                        "_generate",
+                        new=AsyncMock(return_value=response),
+                    ),
+                    self.assertLogs(ai_service.logger, level="WARNING"),
+                    self.assertRaises(ai_service.OllamaResponseError),
+                ):
+                    asyncio.run(
+                        ai_service.answer_question("Why did it stop?", {})
+                    )
+
+    def test_answer_response_rejects_answers_of_100_words_or_more(self):
+        response = json.dumps({
+            "recorded_facts": " ".join(["fact"] * 90),
+            "unknowns": "Cause unknown from available data.",
+            "next_step": "Review logs.",
+        })
+
+        with self.assertRaises(ValidationError):
+            ai_service.AnswerResponse.model_validate_json(response)
 
 
 class DockerEventCollectorTests(unittest.TestCase):

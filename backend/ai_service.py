@@ -10,7 +10,15 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 
 def _configured_ollama_base_url():
@@ -55,6 +63,7 @@ OLLAMA_LOCK_TIMEOUT_SECONDS = 30
 MAX_CONTEXT_TOKENS = 4096
 MAX_RESPONSE_TOKENS = 512
 MAX_ANSWER_TOKENS = 256
+MAX_ANSWER_WORDS = 100
 OLLAMA_KEEP_ALIVE = "10m"
 
 logger = logging.getLogger(__name__)
@@ -95,6 +104,53 @@ class AnalysisResponse(BaseModel):
         if not value:
             raise ValueError("Field must contain non-whitespace text.")
         return value
+
+
+class AnswerResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recorded_facts: StrictStr = Field(
+        min_length=1,
+        max_length=500,
+        description="Only facts directly confirmed by the supplied data.",
+    )
+    unknowns: StrictStr = Field(
+        min_length=1,
+        max_length=300,
+        description=(
+            "What the supplied data cannot establish. If the cause is not "
+            "directly established, include 'Cause unknown from available data.'"
+        ),
+    )
+    next_step: StrictStr = Field(
+        min_length=1,
+        max_length=250,
+        description="One useful action to gather more evidence.",
+    )
+
+    @field_validator("recorded_facts", "unknowns", "next_step")
+    @classmethod
+    def require_non_whitespace_text(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Field must contain non-whitespace text.")
+        if value[-1] not in ".!?":
+            raise ValueError("Field must end with complete sentence punctuation.")
+        return value
+
+    @model_validator(mode="after")
+    def require_concise_answer(self):
+        formatted_answer = (
+            f"Recorded facts: {self.recorded_facts} "
+            f"What cannot be determined: {self.unknowns} "
+            f"Next step: {self.next_step}"
+        )
+        if len(formatted_answer.split()) >= MAX_ANSWER_WORDS:
+            raise ValueError("Answer must contain fewer than 100 words.")
+        return self
+
+
+ANSWER_RESPONSE_SCHEMA = AnswerResponse.model_json_schema()
 
 
 class OllamaError(Exception):
@@ -266,23 +322,36 @@ def _answer_prompt(question, server_context, incident_context=None):
         "- Never infer or list causes from Docker events, exit codes, image names, "
         "container metadata, or timing alone.\n"
         "- State a cause only if the supplied records directly establish it. "
-        "Otherwise write exactly: 'Cause unknown from available data.'\n"
+        "Otherwise put exactly 'Cause unknown from available data.' in unknowns.\n"
         "- Do not infer event-time state from later inspections. Mention event "
         "history gaps only when relevant.\n\n"
-        "Keep the entire answer under 100 words. Use exactly these three "
-        "headings, with one short, complete sentence under each:\n"
-        "Recorded facts:\n"
-        "What cannot be determined:\n"
-        "Next step:\n"
-        "Give one next step only. Do not include hypothetical causes or lists.\n"
-        "Prioritize completing all three sentences over including extra details. "
-        "If space is limited, shorten the facts rather than omit a section or "
-        "leave a sentence unfinished.\n\n"
+        "Return only a JSON object matching the supplied schema, with exactly "
+        "recorded_facts, unknowns, and next_step. Do not add Markdown or keys.\n"
+        "Use one short, complete sentence for each field. Include only the "
+        "most useful incident facts; do not repeat IDs or metadata. Do not list "
+        "hypothetical causes. Keep the final formatted answer under 100 words "
+        "and prioritize finishing all three sentences over extra details.\n\n"
         f"Current ServerWatch telemetry (JSON):\n"
         f"{json.dumps(server_context, separators=(',', ':'))}"
         f"\n\nRetrieved historical incidents (JSON):\n"
         f"{json.dumps(incident_context or [], separators=(',', ':'))}"
         f"\n\nUser question:\n{question}"
+    )
+
+
+def _format_answer_response(response):
+    try:
+        answer = AnswerResponse.model_validate_json(response)
+    except (ValidationError, ValueError, TypeError) as error:
+        logger.warning("Ollama answer validation failed: %s", error)
+        raise OllamaResponseError(
+            "Ollama returned an invalid structured answer."
+        ) from error
+
+    return (
+        f"Recorded facts: {answer.recorded_facts}\n"
+        f"What cannot be determined: {answer.unknowns}\n"
+        f"Next step: {answer.next_step}"
     )
 
 
@@ -340,7 +409,12 @@ async def answer_question(question, server_context):
     """Answer a question using the provided current and historical telemetry."""
     incident_context = await _retrieve_incident_context(question)
     prompt = _answer_prompt(question, server_context, incident_context)
-    return await _generate(prompt, max_response_tokens=MAX_ANSWER_TOKENS)
+    response = await _generate(
+        prompt,
+        response_format=ANSWER_RESPONSE_SCHEMA,
+        max_response_tokens=MAX_ANSWER_TOKENS,
+    )
+    return _format_answer_response(response)
 
 
 async def stream_answer_question(question, server_context):
@@ -351,6 +425,7 @@ async def stream_answer_question(question, server_context):
         "model": OLLAMA_MODEL,
         "keep_alive": OLLAMA_KEEP_ALIVE,
         "stream": True,
+        "format": ANSWER_RESPONSE_SCHEMA,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
@@ -376,6 +451,7 @@ async def stream_answer_question(question, server_context):
     request_started = time.perf_counter()
     response_started = False
     server_timings = {}
+    response_parts = []
     try:
         async with asyncio.timeout(OLLAMA_TIMEOUT_SECONDS):
             async with _new_client(OLLAMA_TIMEOUT_SECONDS) as client:
@@ -420,7 +496,7 @@ async def stream_answer_question(question, server_context):
                             )
                         if content:
                             response_started = True
-                            yield content
+                            response_parts.append(content)
 
                         if chunk.get("done") is True:
                             server_timings = chunk
@@ -430,6 +506,7 @@ async def stream_answer_question(question, server_context):
             raise OllamaResponseError("Ollama returned an empty assistant response.")
         if not server_timings:
             raise OllamaUnavailable("Ollama ended the response before completion.")
+        yield _format_answer_response("".join(response_parts))
     except TimeoutError as error:
         raise OllamaUnavailable("The Ollama stream exceeded its time limit.") from error
     except httpx.TimeoutException as error:
