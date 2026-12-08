@@ -227,7 +227,7 @@ async def _generate(
     finally:
         inference_seconds = time.perf_counter() - request_started
         server_timings = response if isinstance(response, dict) else {}
-        logger.info(
+        logger.warning(
             "Ollama timing model=%s lock_wait=%.3fs request=%.3fs "
             "server_total=%.3fs model_load=%.3fs prompt_eval=%.3fs "
             "generation=%.3fs prompt_bytes=%d approx_prompt_tokens=%d "
