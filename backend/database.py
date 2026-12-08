@@ -289,6 +289,20 @@ def init_db():
                 f"CREATE INDEX IF NOT EXISTS {index_name} "
                 f"ON {table_name}({column_name})"
             )
+        
+        # RAG incident embeddings
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS incident_embeddings  (
+                id INTEGER PRIMARY KEY,
+                source TEXT NOT NULL,
+                record_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                embedding TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(source, record_id)
+
+            )
+        """)
 
 
 def insert_metrics(metrics):
@@ -874,3 +888,48 @@ def get_insights(limit=20):
         """, (limit,)).fetchall()
 
         return [dict(row) for row in rows]
+
+def save_incident_embeddings(chunks):
+    """Save RAG incident embeddings to the database."""
+    now = int(time.time())
+
+    with get_connection() as conn:
+        for chunk in chunks:
+            conn.execute("""
+                INSERT OR REPLACE INTO incident_embeddings (
+                    source, record_id, text, embedding, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                chunk["source"],
+                chunk["record_id"],
+                chunk["text"],
+                json.dumps(chunk["embedding"]),
+                now,
+            ))
+
+
+def get_incident_embeddings():
+    """Load stored incident chunks and their embedding vectors."""
+
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT source, record_id, text, embedding, created_at
+            FROM incident_embeddings
+            ORDER BY created_at DESC
+            """).fetchall()
+    
+    chunks = []
+    for row in rows:
+        chunk = dict(row)
+        try:
+            chunk["embedding"] = json.loads(chunk["embedding"])
+        except (json.JSONDecodeError, TypeError):
+            logger.warning(
+                "Ignoring incident embedding with invalid JSON: %s",
+                chunk,
+            )
+            continue
+        chunks.append(chunk)
+    return chunks
+    
