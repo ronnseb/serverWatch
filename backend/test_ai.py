@@ -516,24 +516,26 @@ class IncidentContextTests(unittest.TestCase):
         prompt = generate.await_args.args[0]
         self.assertIn('"cpu":92', prompt)
         self.assertIn("A prior CPU spike was observed.", prompt)
-        self.assertIn("under 100 words", prompt)
+        self.assertIn("Keep the answer under 100 words.", prompt)
         self.assertIn(
-            "exactly recorded_facts, unknowns, and next_step",
+            "Return only the JSON object matching the schema.",
             prompt,
         )
         self.assertIn(
-            "A Docker stop or die event records a lifecycle change, not its cause.",
+            "A Docker stop/die event, exit code, image or container metadata, or "
+            "timing alone does not establish cause.",
             prompt,
         )
         self.assertIn(
-            "Otherwise put exactly 'Cause unknown from available data.' in unknowns.",
+            "otherwise set unknowns to exactly 'Cause unknown from available data.'",
             prompt,
         )
         self.assertIn(
-            "prioritize finishing all three sentences over extra details.",
+            "Write one brief, complete sentence per field",
             prompt,
         )
-        self.assertIn("Do not list hypothetical causes.", prompt)
+        self.assertIn("Never infer or list causes from these facts.", prompt)
+        self.assertIn("Do not infer event-time state from later inspections.", prompt)
         self.assertIn("Current ServerWatch telemetry (JSON):", prompt)
         self.assertEqual(
             set(generate.await_args.kwargs["response_format"]["properties"]),
