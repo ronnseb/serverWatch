@@ -274,6 +274,10 @@ def _answer_prompt(question, server_context, incident_context=None):
         "Recorded facts: What the data actually confirms.\n"
         "Cause: The established cause, or that it is unknown.\n"
         "Next step: One useful way to investigate further.\n\n"
+        "Maximum answer length: 100 words. "
+        "Do not repeat incident details unnecessarily. "
+        "Do not list hypothetical causes. "
+        "Finish every answer with a complete sentence."
 
         f"Current ServerWatch telemetry (JSON):\n"
         f"{json.dumps(server_context, separators=(',', ':'))}"
