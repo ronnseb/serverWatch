@@ -298,10 +298,54 @@ def init_db():
                 record_id INTEGER NOT NULL,
                 text TEXT NOT NULL,
                 embedding TEXT NOT NULL,
+                timestamp INTEGER,
                 created_at INTEGER NOT NULL,
                 UNIQUE(source, record_id)
 
             )
+        """)
+        # Migrate existing databases if timestamp is missing.
+        columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(incident_embeddings)"
+            ).fetchall()
+        }
+
+        if "timestamp" not in columns:
+            conn.execute(
+                "ALTER TABLE incident_embeddings ADD COLUMN timestamp INTEGER"
+            )
+
+        conn.execute("""
+            UPDATE incident_embeddings
+            SET timestamp = (
+                SELECT events.timestamp
+                FROM events
+                WHERE events.id = incident_embeddings.record_id
+            )
+            WHERE source = 'monitoring'
+              AND timestamp IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM events
+                  WHERE events.id = incident_embeddings.record_id
+              )
+        """)
+        conn.execute("""
+            UPDATE incident_embeddings
+            SET timestamp = (
+                SELECT docker_events.timestamp
+                FROM docker_events
+                WHERE docker_events.id = incident_embeddings.record_id
+            )
+            WHERE source = 'docker'
+              AND timestamp IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM docker_events
+                  WHERE docker_events.id = incident_embeddings.record_id
+              )
         """)
 
 
@@ -897,14 +941,15 @@ def save_incident_embeddings(chunks):
         for chunk in chunks:
             conn.execute("""
                 INSERT OR REPLACE INTO incident_embeddings (
-                    source, record_id, text, embedding, created_at
+                    source, record_id, text, embedding,timestamp, created_at
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
             """, (
                 chunk["source"],
                 chunk["record_id"],
                 chunk["text"],
                 json.dumps(chunk["embedding"]),
+                chunk.get("timestamp"),
                 now,
             ))
 
@@ -914,7 +959,7 @@ def get_incident_embeddings():
 
     with get_connection() as conn:
         rows = conn.execute("""
-            SELECT source, record_id, text, embedding, created_at
+            SELECT source, record_id, text, embedding,timestamp, created_at
             FROM incident_embeddings
             ORDER BY created_at DESC
             """).fetchall()

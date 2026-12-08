@@ -1,11 +1,12 @@
 import math
+from datetime import datetime, timezone
+
 from database import get_incident_embeddings
 from embeddings import create_embeddings
 
 
-
 RECENCY_TIMEFRAME_DAYS = 30
-RECENCY_WEIGHT = 0.1 
+RECENCY_WEIGHT = 0.1
 
 
 def cosine_similarity(vec1, vec2):
@@ -24,36 +25,21 @@ def cosine_similarity(vec1, vec2):
 
 
 def get_recency_score(chunk):
-    """Return a score between 0 and 1 based on incident age."""
-    text = chunk.get("text", "")
-
+    """Return a score between 0 and 1 based on the stored event timestamp."""
+    timestamp = chunk.get("timestamp")
+    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+        return 0.0
     try:
-        time_line = next(
-            line for line in text.splitlines()
-            if line.startswith("Time:")
-        )
-
-        timestamp = time_line.replace("Time:", "", 1).strip()
-        incident_time = datetime.fromisoformat(
-            timestamp.replace("Z", "+00:00")
-        )
-
-        if incident_time.tzinfo is None:
-            incident_time = incident_time.replace(tzinfo=timezone.utc)
-
-        age_seconds = max(
-            0,
-            (datetime.now(timezone.utc) - incident_time).total_seconds()
-        )
-
-        half_life_seconds = RECENCY_TIMEFRAME_DAYS * 24 * 60 * 60
-
-        return 0.5 ** (age_seconds / half_life_seconds)
-
-    except (StopIteration, ValueError, TypeError):
-        # If the timestamp is missing or invalid, don't give a recency bonus.
+        incident_time = datetime.fromtimestamp(float(timestamp), timezone.utc)
+    except (OverflowError, OSError, TypeError, ValueError):
         return 0.0
 
+    age_seconds = max(
+        0.0,
+        (datetime.now(timezone.utc) - incident_time).total_seconds(),
+    )
+    half_life_seconds = RECENCY_TIMEFRAME_DAYS * 24 * 60 * 60
+    return 0.5 ** (age_seconds / half_life_seconds)
 
 
 def retrieve_similar_chunks(question, top_k=3):
