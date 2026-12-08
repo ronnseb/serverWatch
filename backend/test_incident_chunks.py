@@ -79,6 +79,7 @@ class IncidentChunkTests(unittest.TestCase):
             database.count_incidents(),
             {"monitoring": 2, "docker": 0, "total": 2},
         )
+        self.assertEqual(resolved_chunk["timestamp"], old_timestamp)
         resolved_incident = next(
             incident for incident in incidents
             if incident["record_id"] == resolved_id
@@ -108,6 +109,7 @@ class IncidentChunkTests(unittest.TestCase):
         chunk = incident_to_chunk(incident)
 
         self.assertEqual(incident["source"], "docker")
+        self.assertEqual(chunk["timestamp"], 100)
         self.assertIn("Source: docker", chunk["text"])
         self.assertIn("Event: die", chunk["text"])
         self.assertIn("Container: worker (container-full-id)", chunk["text"])
@@ -133,6 +135,7 @@ class IncidentChunkTests(unittest.TestCase):
         self.assertIn("Event: threshold", chunk["text"])
         self.assertIn(f"Description: {'x' * 300}...", chunk["text"])
         self.assertNotIn("Time:", chunk["text"])
+        self.assertIsNone(chunk["timestamp"])
         self.assertNotIn("Severity:", chunk["text"])
         self.assertNotIn("Resolved:", chunk["text"])
         self.assertNotIn("None", chunk["text"])

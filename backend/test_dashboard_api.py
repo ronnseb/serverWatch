@@ -129,7 +129,15 @@ class DashboardApiTests(unittest.TestCase):
                     "StartedAt": "2025-01-01T00:01:00Z",
                     "FinishedAt": "0001-01-01T00:00:00Z",
                     "ExitCode": 0,
-                    "Health": {"Status": "healthy", "Log": [{"Output": "secret-output"}]},
+                    "Health": {
+                        "Status": "healthy",
+                        "Log": [{
+                            "Start": "2025-01-01T00:02:00Z",
+                            "End": "2025-01-01T00:02:01Z",
+                            "ExitCode": 0,
+                            "Output": "secret-output",
+                        }],
+                    },
                 },
                 "HostConfig": {"NetworkMode": "bridge"},
                 "NetworkSettings": {
@@ -175,6 +183,14 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(result["image_tag"], "2.1")
         self.assertEqual(result["image_digest"], "sha256:abc123")
         self.assertEqual(result["health_status"], "healthy")
+        self.assertEqual(
+            result["health_check"]["recent_checks"],
+            [{
+                "started_at": "2025-01-01T00:02:00Z",
+                "completed_at": "2025-01-01T00:02:01Z",
+                "exit_code": 0,
+            }],
+        )
         self.assertEqual(result["network"]["ip_address"], "10.0.0.2")
         self.assertEqual(result["network"]["published_ports"][0]["host_port"], "8080")
         self.assertEqual(result["mounts"][0]["source"], "/srv/worker")
