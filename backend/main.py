@@ -384,6 +384,13 @@ def _get_ai_context(hours):
     return context
 
 
+def _invalid_ai_response_detail(error):
+    detail = "The local Ollama service returned an invalid response."
+    if error.fallback_detail:
+        return f"{detail}\n\n{error.fallback_detail}"
+    return detail
+
+
 def _raise_ai_http_error(error):
     if isinstance(error, OllamaUnavailable):
         raise HTTPException(
@@ -393,7 +400,7 @@ def _raise_ai_http_error(error):
     if isinstance(error, OllamaResponseError):
         raise HTTPException(
             status_code=502,
-            detail="The local Ollama service returned an invalid response.",
+            detail=_invalid_ai_response_detail(error),
         ) from error
     raise HTTPException(status_code=502, detail="Unable to complete the AI request.") from error
 
@@ -566,6 +573,11 @@ async def ai_chat_stream(request: AIChatRequest):
             yield json.dumps({
                 "type": "error",
                 "detail": "The local Ollama service is unavailable or timed out.",
+            }) + "\n"
+        except OllamaResponseError as error:
+            yield json.dumps({
+                "type": "error",
+                "detail": _invalid_ai_response_detail(error),
             }) + "\n"
         except OllamaError:
             yield json.dumps({

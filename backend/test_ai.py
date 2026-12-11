@@ -216,6 +216,67 @@ class OllamaServiceTests(unittest.TestCase):
         )
         self.assertTrue(fake_stream.closed)
 
+    def test_chat_stream_validation_failure_includes_system_fallback(self):
+        class FakeStream(httpx.AsyncByteStream):
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+                self.closed = False
+
+            async def __aiter__(self):
+                for chunk in self.chunks:
+                    yield chunk
+
+            async def aclose(self):
+                self.closed = True
+
+        invalid_answer = json.dumps({
+            "recorded_facts": "A stop event was recorded.",
+            "unknowns": "Cause unknown from available data",
+            "next_step": "Review logs before the",
+        })
+        fake_stream = FakeStream([
+            (
+                json.dumps({
+                    "message": {"content": invalid_answer},
+                    "done": False,
+                }) + "\n"
+            ).encode(),
+            b'{"done":true,"eval_count":10}\n',
+        ])
+        transport = httpx.MockTransport(
+            lambda _request: httpx.Response(200, stream=fake_stream)
+        )
+
+        async def consume():
+            return [
+                answer
+                async for answer in ai_service.stream_answer_question(
+                    "Why did it stop?",
+                    {},
+                )
+            ]
+
+        with (
+            patch.object(
+                ai_service,
+                "_new_client",
+                side_effect=lambda timeout: httpx.AsyncClient(
+                    transport=transport,
+                    timeout=timeout,
+                ),
+            ),
+            self.assertLogs(ai_service.logger, level="WARNING"),
+            self.assertRaises(ai_service.OllamaResponseError) as error,
+        ):
+            asyncio.run(consume())
+
+        self.assertIn(
+            "System-generated fallback:",
+            error.exception.fallback_detail,
+        )
+        self.assertTrue(fake_stream.closed)
+        self.assertFalse(ai_service._inference_lock.locked())
+
     def test_chat_stream_cancellation_closes_response_and_releases_lock(self):
         class HangingStream(httpx.AsyncByteStream):
             def __init__(self):
@@ -585,6 +646,40 @@ class IncidentContextTests(unittest.TestCase):
                         ai_service.answer_question("Why did it stop?", {})
                     )
 
+    def test_answer_question_exposes_validated_fallback_without_retry(self):
+        invalid_response = json.dumps({
+            "recorded_facts": "A stop event was recorded.",
+            "unknowns": "Cause unknown from available data",
+            "next_step": "Review logs before the",
+        })
+
+        with (
+            patch.object(
+                ai_service,
+                "_retrieve_incident_context",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                ai_service,
+                "_generate",
+                new=AsyncMock(return_value=invalid_response),
+            ) as generate,
+            self.assertLogs(ai_service.logger, level="WARNING"),
+            self.assertRaises(ai_service.OllamaResponseError) as error,
+        ):
+            asyncio.run(ai_service.answer_question("Why did it stop?", {}))
+
+        self.assertEqual(generate.await_count, 1)
+        self.assertEqual(
+            error.exception.fallback_detail,
+            "System-generated fallback:\n"
+            "Recorded facts: The generated answer failed validation; "
+            "no incident facts are asserted.\n"
+            "What cannot be determined: The cause cannot be established "
+            "from the invalid answer.\n"
+            "Next step: Review the recorded events and logs for direct evidence.",
+        )
+
     def test_answer_response_rejects_answers_of_100_words_or_more(self):
         response = json.dumps({
             "recorded_facts": " ".join(["fact"] * 90),
@@ -838,6 +933,40 @@ class AIEndpointTests(unittest.TestCase):
         self.assertEqual(result.response, "Historical metrics are unavailable.")
         self.assertEqual(result.history_samples, 0)
 
+    def test_chat_keeps_502_and_includes_system_fallback(self):
+        fallback = (
+            "System-generated fallback:\n"
+            "Recorded facts: The generated answer failed validation; "
+            "no incident facts are asserted.\n"
+            "What cannot be determined: The cause cannot be established "
+            "from the invalid answer.\n"
+            "Next step: Review the recorded events and logs for direct evidence."
+        )
+        with (
+            patch.object(main, "_get_ai_context", return_value=self.context),
+            patch.object(
+                ai_service,
+                "answer_question",
+                new=AsyncMock(
+                    side_effect=ai_service.OllamaResponseError(
+                        "invalid response",
+                        fallback_detail=fallback,
+                    )
+                ),
+            ),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(main.ai_chat(
+                    main.AIChatRequest(message="Why did it stop?")
+                ))
+
+        self.assertEqual(error.exception.status_code, 502)
+        self.assertIn(
+            "The local Ollama service returned an invalid response.",
+            error.exception.detail,
+        )
+        self.assertIn(fallback, error.exception.detail)
+
     def test_streaming_chat_emits_token_and_completion_events(self):
         async def fake_stream(_message, _context):
             yield "Hello "
@@ -867,6 +996,43 @@ class AIEndpointTests(unittest.TestCase):
         )
         self.assertEqual(events[2]["type"], "done")
         self.assertGreaterEqual(events[2]["elapsed_seconds"], 0)
+
+    def test_streaming_chat_includes_system_fallback_in_error_event(self):
+        fallback = (
+            "System-generated fallback:\n"
+            "Recorded facts: The generated answer failed validation; "
+            "no incident facts are asserted.\n"
+            "What cannot be determined: The cause cannot be established "
+            "from the invalid answer.\n"
+            "Next step: Review the recorded events and logs for direct evidence."
+        )
+
+        async def fake_stream(_message, _context):
+            raise ai_service.OllamaResponseError(
+                "invalid response",
+                fallback_detail=fallback,
+            )
+            yield ""
+
+        with (
+            patch.object(main, "_get_ai_context", return_value=self.context),
+            patch.object(
+                ai_service,
+                "stream_answer_question",
+                new=fake_stream,
+            ),
+        ):
+            response = asyncio.run(main.ai_chat_stream(
+                main.AIChatRequest(message="Why did it stop?")
+            ))
+
+            async def collect():
+                return [line async for line in response.body_iterator]
+
+            events = [json.loads(line) for line in asyncio.run(collect())]
+
+        self.assertEqual(events[0]["type"], "error")
+        self.assertIn(fallback, events[0]["detail"])
 
     def test_chat_returns_service_unavailable_when_ollama_is_offline(self):
         with (

@@ -164,6 +164,10 @@ class OllamaUnavailable(OllamaError):
 class OllamaResponseError(OllamaError):
     """Ollama returned an invalid or unsuccessful response."""
 
+    def __init__(self, message, *, fallback_detail=None):
+        super().__init__(message)
+        self.fallback_detail = fallback_detail
+
 
 def _new_client(timeout):
     return httpx.AsyncClient(
@@ -373,6 +377,21 @@ def _format_answer_response(response):
     )
 
 
+def _answer_validation_fallback_error(error):
+    fallback = AnswerResponse(
+        recorded_facts=(
+            "The generated answer failed validation; no incident facts are asserted."
+        ),
+        unknowns="The cause cannot be established from the invalid answer.",
+        next_step="Review the recorded events and logs for direct evidence.",
+    )
+    fallback_text = _format_answer_response(fallback.model_dump_json())
+    return OllamaResponseError(
+        str(error),
+        fallback_detail=f"System-generated fallback:\n{fallback_text}",
+    )
+
+
 _INCIDENT_CONTEXT_FIELD_LIMITS = {
     "Time": 40,
     "Event": 60,
@@ -432,7 +451,10 @@ async def answer_question(question, server_context):
         response_format=ANSWER_RESPONSE_SCHEMA,
         max_response_tokens=MAX_ANSWER_TOKENS,
     )
-    return _format_answer_response(response)
+    try:
+        return _format_answer_response(response)
+    except OllamaResponseError as error:
+        raise _answer_validation_fallback_error(error) from error
 
 
 async def stream_answer_question(question, server_context):
@@ -524,7 +546,11 @@ async def stream_answer_question(question, server_context):
             raise OllamaResponseError("Ollama returned an empty assistant response.")
         if not server_timings:
             raise OllamaUnavailable("Ollama ended the response before completion.")
-        yield _format_answer_response("".join(response_parts))
+        try:
+            answer = _format_answer_response("".join(response_parts))
+        except OllamaResponseError as error:
+            raise _answer_validation_fallback_error(error) from error
+        yield answer
     except TimeoutError as error:
         raise OllamaUnavailable("The Ollama stream exceeded its time limit.") from error
     except httpx.TimeoutException as error:
