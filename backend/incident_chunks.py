@@ -85,6 +85,21 @@ def incident_to_chunk(incident):
     if container:
         lines.append(f"Container: {container}")
 
+    inspection = incident.get("inspection")
+    if isinstance(inspection, dict):
+        for label, key in (
+            ("Inspection status", "status"),
+            ("Inspection exit code", "exit_code"),
+            ("Inspection restart count", "restart_count"),
+            ("Inspection OOM killed", "oom_killed"),
+            ("Inspection started at", "started_at"),
+            ("Inspection finished at", "finished_at"),
+            ("Inspection error", "error_message"),
+        ):
+            value = _scalar(inspection.get(key))
+            if value is not None:
+                lines.append(f"{label}: {value}")
+
     metric_name = _text(incident.get("metric_name"))
     metric_value = _scalar(incident.get("metric_value"))
     threshold = _scalar(incident.get("threshold_value"))

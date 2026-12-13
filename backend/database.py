@@ -723,10 +723,11 @@ def get_incident_records():
             FROM events
             ORDER BY timestamp DESC, id DESC
         """).fetchall()
-        # Legacy state fields may describe a later inspection, not event time.
+        # These state fields may describe a later inspection, not event time.
         docker_rows = conn.execute("""
             SELECT id, timestamp, event_type, container_id, container_name,
-                   actor_attributes_json
+                   actor_attributes_json, status, exit_code, restart_count,
+                   oom_killed, started_at, finished_at, error_message
             FROM docker_events
             ORDER BY timestamp DESC, id DESC
         """).fetchall()
@@ -783,6 +784,15 @@ def get_incident_records():
             "threshold_value": None,
             "resolved": None,
             "event_details": attributes,
+            "inspection": {
+                "status": event["status"],
+                "exit_code": event["exit_code"],
+                "restart_count": event["restart_count"],
+                "oom_killed": event["oom_killed"],
+                "started_at": event["started_at"],
+                "finished_at": event["finished_at"],
+                "error_message": event["error_message"],
+            },
         })
 
     return sorted(
