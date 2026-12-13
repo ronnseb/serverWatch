@@ -1,12 +1,35 @@
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-DB_PATH = Path("/mnt/mirror/serverwatch/data/serverwatch.db")
+PRODUCTION_DB_PATH = Path("/mnt/mirror/serverwatch/data/serverwatch.db")
+
+
+def _configured_db_path():
+    configured_path = os.environ.get("SERVERWATCH_DB_PATH")
+    db_path = (
+        Path(configured_path).expanduser()
+        if configured_path
+        else PRODUCTION_DB_PATH
+    )
+    environment = os.environ.get("SERVERWATCH_ENV", "production").strip().lower()
+    if (
+        environment == "development"
+        and db_path.resolve() == PRODUCTION_DB_PATH.resolve()
+    ):
+        raise RuntimeError(
+            "Development mode must not use the production SQLite database. "
+            "Set SERVERWATCH_DB_PATH to a separate local file."
+        )
+    return db_path
+
+
+DB_PATH = _configured_db_path()
 METRICS_RETENTION_DAYS = 90
 DOCKER_EVENT_ATTRIBUTE_KEYS = frozenset({"name", "image", "exitCode", "signal"})
 DOCKER_EVENT_ATTRIBUTE_VALUE_LIMIT = 300
