@@ -99,6 +99,7 @@ class AIStatusResponse(BaseModel):
 class AIChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     hours: int = Field(default=24, ge=1, le=168)
+    use_rag: bool = True
 
     @field_validator("message")
     @classmethod
@@ -538,7 +539,11 @@ async def ai_status():
 async def ai_chat(request: AIChatRequest):
     context = await asyncio.to_thread(_get_ai_context, request.hours)
     try:
-        answer = await ai_service.answer_question(request.message.strip(), context)
+        answer = await ai_service.answer_question(
+            request.message.strip(),
+            context,
+            use_rag=request.use_rag,
+        )
     except OllamaError as error:
         _raise_ai_http_error(error)
 
@@ -561,6 +566,7 @@ async def ai_chat_stream(request: AIChatRequest):
             async for content in ai_service.stream_answer_question(
                 request.message,
                 context,
+                use_rag=request.use_rag,
             ):
                 yield json.dumps(
                     {"type": "token", "content": content},

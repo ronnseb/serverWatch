@@ -57,7 +57,7 @@ OLLAMA_BASE_URL = _configured_ollama_base_url()
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b").strip()
 if not OLLAMA_MODEL:
     raise RuntimeError("OLLAMA_MODEL must not be empty.")
-OLLAMA_TIMEOUT_SECONDS = 300
+OLLAMA_TIMEOUT_SECONDS = 600
 OLLAMA_STATUS_TIMEOUT_SECONDS = 3
 OLLAMA_LOCK_TIMEOUT_SECONDS = 30
 MAX_CONTEXT_TOKENS = 4096
@@ -361,10 +361,6 @@ def _docker_evidence_record(incident):
 
 
 def _answer_prompt(question, server_context, incident_context=None):
-    has_docker_context = any(
-        incident.get("source") == "docker"
-        for incident in incident_context or []
-    )
     prompt_incidents = []
     for incident in incident_context or []:
         if incident.get("source") == "docker":
@@ -380,12 +376,10 @@ def _answer_prompt(question, server_context, incident_context=None):
             prompt_incident["timestamp"] = incident["timestamp"]
         prompt_incidents.append(prompt_incident)
 
-    current_context = ""
-    if not has_docker_context:
-        current_context = (
-            "Current ServerWatch telemetry (JSON):\n"
-            f"{json.dumps(server_context, separators=(',', ':'))}\n\n"
-        )
+    current_context = (
+        "Current ServerWatch telemetry (JSON):\n"
+        f"{json.dumps(server_context, separators=(',', ':'))}\n\n"
+    )
     return (
         "Answer the user's question using the relevant evidence below. Keep the "
         "answer concise and conversational. Do not list unrelated incidents or "
@@ -518,9 +512,13 @@ async def _retrieve_incident_context(question):
         return []
 
 
-async def answer_question(question, server_context):
+async def answer_question(question, server_context, use_rag=True):
     """Answer a question using the provided current and historical telemetry."""
-    incident_context = await _retrieve_incident_context(question)
+    incident_context = (
+        await _retrieve_incident_context(question)
+        if use_rag
+        else []
+    )
     prompt = _answer_prompt(question, server_context, incident_context)
     response = await _generate(
         prompt,
@@ -530,9 +528,13 @@ async def answer_question(question, server_context):
     return _answer_text(response)
 
 
-async def stream_answer_question(question, server_context):
+async def stream_answer_question(question, server_context, use_rag=True):
     """Generate and yield a plain-text assistant response."""
-    incident_context = await _retrieve_incident_context(question)
+    incident_context = (
+        await _retrieve_incident_context(question)
+        if use_rag
+        else []
+    )
     prompt = _answer_prompt(question, server_context, incident_context)
     payload = {
         "model": OLLAMA_MODEL,

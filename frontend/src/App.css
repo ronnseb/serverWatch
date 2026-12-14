@@ -1074,6 +1074,21 @@
   animation: ai-pulse 1.1s ease-in-out infinite alternate;
 }
 
+.chat-rag-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 10px;
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.chat-rag-toggle input {
+  width: auto;
+  margin: 0;
+  accent-color: var(--amber);
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

@@ -571,6 +571,7 @@ function AiPanel() {
   const [analysisLoading, setAnalysisLoading] = useState(false)
   const [analysisError, setAnalysisError] = useState('')
   const [question, setQuestion] = useState('')
+  const [useRag, setUseRag] = useState(true)
   const [chatLoading, setChatLoading] = useState(false)
   const [chatStarted, setChatStarted] = useState(false)
   const [chatError, setChatError] = useState('')
@@ -669,7 +670,7 @@ function AiPanel() {
       const completion = await streamNdjsonResponse(`${API_BASE_URL}/ai/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, hours: 24 }),
+        body: JSON.stringify({ message, hours: 24, use_rag: useRag }),
       }, (token) => {
         setChatStarted(true)
         setMessages((current) => current.map((item, index) => (
@@ -807,6 +808,14 @@ function AiPanel() {
             )}
           </div>
           {chatError && <p className="ai-error" role="alert">{chatError}</p>}
+          <label className="chat-rag-toggle">
+            <input
+              type="checkbox"
+              checked={useRag}
+              onChange={(event) => setUseRag(event.target.checked)}
+            />
+            <span>Use historical incident retrieval (RAG)</span>
+          </label>
           <form className="chat-form" onSubmit={sendQuestion}>
             <label className="visually-hidden" htmlFor="ai-question">Ask ServerWatch AI</label>
             <input
