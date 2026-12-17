@@ -1089,6 +1089,47 @@
   accent-color: var(--amber);
 }
 
+.chat-provider {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.chat-provider select {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--text-primary);
+  background: #121416;
+  font-size: 10px;
+}
+
+.chat-provider-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 8px;
+  color: var(--text-dim);
+  font-size: 9px;
+}
+
+.chat-provider-status--online {
+  color: var(--green);
+}
+
+.chat-provider-status--offline,
+.chat-provider-status--model_unavailable {
+  color: var(--red);
+}
+
+.chat-provider-status code {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

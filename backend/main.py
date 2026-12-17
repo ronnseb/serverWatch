@@ -100,6 +100,7 @@ class AIChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     hours: int = Field(default=24, ge=1, le=168)
     use_rag: bool = True
+    provider: Literal["ollama", "azure"] = "ollama"
 
     @field_validator("message")
     @classmethod
@@ -115,6 +116,7 @@ class AIChatResponse(BaseModel):
     generated_at: int
     period_hours: int
     history_samples: int
+    elapsed_seconds: float
 
 
 class AIAnalysisRequest(BaseModel):
@@ -385,20 +387,26 @@ def _get_ai_context(hours):
     return context
 
 
-def _invalid_ai_response_detail():
+def _invalid_ai_response_detail(provider="ollama"):
+    if provider == "azure":
+        return "Azure OpenAI returned an invalid response."
     return "The local Ollama service returned an invalid response."
 
 
-def _raise_ai_http_error(error):
-    if isinstance(error, OllamaUnavailable):
+def _raise_ai_http_error(error, provider="ollama"):
+    if isinstance(error, (OllamaUnavailable, ai_service.AzureUnavailable)):
+        if provider == "azure":
+            detail = "Azure OpenAI is unavailable or timed out."
+        else:
+            detail = "The local Ollama service is unavailable or timed out."
         raise HTTPException(
             status_code=503,
-            detail="The local Ollama service is unavailable or timed out.",
+            detail=detail,
         ) from error
-    if isinstance(error, OllamaResponseError):
+    if isinstance(error, (OllamaResponseError, ai_service.AzureResponseError)):
         raise HTTPException(
             status_code=502,
-            detail=_invalid_ai_response_detail(),
+            detail=_invalid_ai_response_detail(provider),
         ) from error
     raise HTTPException(status_code=502, detail="Unable to complete the AI request.") from error
 
@@ -429,6 +437,8 @@ async def lifespan(app: FastAPI):
             )
         except asyncio.CancelledError:
             raise
+        finally:
+            await ai_service.close_azure_client()
 
 
 def collect_and_store_container_metrics():
@@ -531,28 +541,38 @@ def metrics_history(
 
 
 @app.get("/ai/status", response_model=AIStatusResponse)
-async def ai_status():
-    return await ai_service.get_status()
+async def ai_status(provider: Literal["ollama", "azure"] = "ollama"):
+    return await ai_service.get_provider_status(provider)
 
 
 @app.post("/ai/chat", response_model=AIChatResponse)
 async def ai_chat(request: AIChatRequest):
+    request_started = time.perf_counter()
     context = await asyncio.to_thread(_get_ai_context, request.hours)
     try:
-        answer = await ai_service.answer_question(
-            request.message.strip(),
-            context,
-            use_rag=request.use_rag,
-        )
-    except OllamaError as error:
-        _raise_ai_http_error(error)
+        if request.provider == "ollama":
+            answer = await ai_service.answer_question(
+                request.message.strip(),
+                context,
+                use_rag=request.use_rag,
+            )
+        else:
+            answer = await ai_service.answer_question_with_provider(
+                request.message.strip(),
+                context,
+                use_rag=request.use_rag,
+                provider=request.provider,
+            )
+    except (OllamaError, ai_service.AzureError) as error:
+        _raise_ai_http_error(error, request.provider)
 
     return AIChatResponse(
         response=answer,
-        model=ai_service.OLLAMA_MODEL,
+        model=ai_service.model_for_provider(request.provider),
         generated_at=int(time.time()),
         period_hours=request.hours,
         history_samples=context["historical_metrics"]["sample_count"],
+        elapsed_seconds=round(time.perf_counter() - request_started, 3),
     )
 
 
@@ -563,15 +583,34 @@ async def ai_chat_stream(request: AIChatRequest):
 
     async def stream_events():
         try:
-            async for content in ai_service.stream_answer_question(
-                request.message,
-                context,
-                use_rag=request.use_rag,
-            ):
+            if request.provider == "ollama":
+                stream = ai_service.stream_answer_question(
+                    request.message,
+                    context,
+                    use_rag=request.use_rag,
+                )
+            else:
+                stream = ai_service.stream_answer_question_with_provider(
+                    request.message,
+                    context,
+                    use_rag=request.use_rag,
+                    provider=request.provider,
+                )
+            async for content in stream:
                 yield json.dumps(
                     {"type": "token", "content": content},
                     separators=(",", ":"),
                 ) + "\n"
+        except ai_service.AzureUnavailable:
+            yield json.dumps({
+                "type": "error",
+                "detail": "Azure OpenAI is unavailable or timed out.",
+            }) + "\n"
+        except ai_service.AzureResponseError:
+            yield json.dumps({
+                "type": "error",
+                "detail": _invalid_ai_response_detail("azure"),
+            }) + "\n"
         except OllamaUnavailable:
             yield json.dumps({
                 "type": "error",
@@ -585,7 +624,7 @@ async def ai_chat_stream(request: AIChatRequest):
         except OllamaError:
             yield json.dumps({
                 "type": "error",
-                "detail": "The local Ollama service returned an invalid response.",
+                "detail": _invalid_ai_response_detail(),
             }) + "\n"
         else:
             yield json.dumps({

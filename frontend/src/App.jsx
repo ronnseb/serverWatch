@@ -572,6 +572,8 @@ function AiPanel() {
   const [analysisError, setAnalysisError] = useState('')
   const [question, setQuestion] = useState('')
   const [useRag, setUseRag] = useState(true)
+  const [chatProvider, setChatProvider] = useState('ollama')
+  const [chatStatus, setChatStatus] = useState(null)
   const [chatLoading, setChatLoading] = useState(false)
   const [chatStarted, setChatStarted] = useState(false)
   const [chatError, setChatError] = useState('')
@@ -612,6 +614,38 @@ function AiPanel() {
       clearInterval(interval)
     }
   }, [])
+
+  useEffect(() => {
+    if (chatProvider !== 'azure') return
+
+    let active = true
+    const fetchChatStatus = () => {
+      fetch(`${API_BASE_URL}/ai/status?provider=${chatProvider}`)
+        .then((response) => {
+          if (!response.ok) throw new Error('Unable to check AI provider status')
+          return response.json()
+        })
+        .then((data) => {
+          if (active) setChatStatus(data)
+        })
+        .catch(() => {
+          if (active) {
+            setChatStatus({
+              status: 'offline',
+              model: chatProvider === 'azure' ? 'gpt-4.1-mini' : 'qwen2.5:3b',
+              model_available: false,
+            })
+          }
+        })
+    }
+
+    fetchChatStatus()
+    const interval = setInterval(fetchChatStatus, 30000)
+    return () => {
+      active = false
+      clearInterval(interval)
+    }
+  }, [chatProvider])
 
   useEffect(() => {
     fetch(`${API_BASE_URL}/ai/insights?limit=1`)
@@ -670,7 +704,12 @@ function AiPanel() {
       const completion = await streamNdjsonResponse(`${API_BASE_URL}/ai/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, hours: 24, use_rag: useRag }),
+        body: JSON.stringify({
+          message,
+          hours: 24,
+          use_rag: useRag,
+          provider: chatProvider,
+        }),
       }, (token) => {
         setChatStarted(true)
         setMessages((current) => current.map((item, index) => (
@@ -712,6 +751,7 @@ function AiPanel() {
       : status?.status === 'offline'
         ? 'Offline'
         : 'Checking'
+  const activeChatStatus = chatProvider === 'ollama' ? status : chatStatus
 
   return (
     <section className="ai-panel" aria-labelledby="ai-heading">
@@ -782,6 +822,17 @@ function AiPanel() {
               <p className="eyebrow">Ask about this host</p>
               <h3>AI chat</h3>
             </div>
+            <label className="chat-provider">
+              <span>Provider</span>
+              <select
+                value={chatProvider}
+                onChange={(event) => setChatProvider(event.target.value)}
+                disabled={chatLoading}
+              >
+                <option value="ollama">Ollama</option>
+                <option value="azure">Azure GPT-4.1 mini</option>
+              </select>
+            </label>
           </div>
           <div className="chat-messages" aria-live="polite" ref={chatMessagesRef}>
             {messages.length === 0 && (
@@ -803,7 +854,9 @@ function AiPanel() {
             {chatLoading && (
               <p className="chat-pending" role="status">
                 <span className="loading-indicator" aria-hidden="true" />
-                {chatStarted ? 'Streaming response…' : 'Waiting for Ollama…'}
+                {chatStarted
+                  ? 'Streaming response…'
+                  : `Waiting for ${chatProvider === 'azure' ? 'Azure OpenAI' : 'Ollama'}…`}
               </p>
             )}
           </div>
@@ -816,6 +869,19 @@ function AiPanel() {
             />
             <span>Use historical incident retrieval (RAG)</span>
           </label>
+          <div
+            className={`chat-provider-status chat-provider-status--${activeChatStatus?.status || 'checking'}`}
+            role="status"
+          >
+            {activeChatStatus?.status === 'online'
+              ? 'Online'
+              : activeChatStatus?.status === 'model_unavailable'
+                ? 'Model unavailable'
+                : activeChatStatus?.status === 'offline'
+                  ? 'Offline'
+                  : 'Checking'}
+            {activeChatStatus?.model && <code>{activeChatStatus.model}</code>}
+          </div>
           <form className="chat-form" onSubmit={sendQuestion}>
             <label className="visually-hidden" htmlFor="ai-question">Ask ServerWatch AI</label>
             <input
@@ -825,12 +891,12 @@ function AiPanel() {
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
               placeholder="Ask a question about your server…"
-              disabled={chatLoading || status?.status !== 'online'}
+              disabled={chatLoading || activeChatStatus?.status !== 'online'}
             />
             <button
               className="ai-button"
               type="submit"
-              disabled={chatLoading || !question.trim() || status?.status !== 'online'}
+              disabled={chatLoading || !question.trim() || activeChatStatus?.status !== 'online'}
             >
               Send
             </button>

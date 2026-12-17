@@ -1,4 +1,4 @@
-"""Local, read-only Ollama integration for ServerWatch."""
+"""ServerWatch AI providers: local Ollama and Azure OpenAI."""
 
 import asyncio
 import ipaddress
@@ -11,6 +11,9 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
+from azure.core.exceptions import ClientAuthenticationError
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, OpenAIError
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -65,6 +68,9 @@ MAX_RESPONSE_TOKENS = 512
 MAX_ANSWER_TOKENS = 512
 MAX_ANSWER_CHARS = 4000
 OLLAMA_KEEP_ALIVE = "10m"
+AZURE_OPENAI_ENDPOINT = "https://serverwatch.services.ai.azure.com/openai/v1"
+AZURE_OPENAI_MODEL = "gpt-4.1-mini"
+AZURE_OPENAI_TIMEOUT_SECONDS = 600
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +90,8 @@ ANALYSIS_RETRY_PROMPT = (
 )
 
 _inference_lock = asyncio.Lock()
+_azure_credential = None
+_azure_client = None
 
 
 class AnalysisResponse(BaseModel):
@@ -117,6 +125,18 @@ class OllamaResponseError(OllamaError):
 
 class OllamaTruncatedResponse(OllamaResponseError):
     """Ollama stopped generation at an output limit."""
+
+
+class AzureError(Exception):
+    """Base error for Azure OpenAI communication or response failures."""
+
+
+class AzureUnavailable(AzureError):
+    """Azure OpenAI or its configured identity could not be reached."""
+
+
+class AzureResponseError(AzureError):
+    """Azure OpenAI returned an invalid or unsuccessful response."""
 
 
 def _new_client(timeout):
@@ -204,6 +224,83 @@ async def get_status():
         "model": OLLAMA_MODEL,
         "model_available": available,
     }
+
+
+def _get_azure_client():
+    global _azure_client, _azure_credential
+    if _azure_client is None:
+        credential = DefaultAzureCredential()
+        token_provider = get_bearer_token_provider(
+            credential,
+            "https://ai.azure.com/.default",
+        )
+        _azure_client = AsyncOpenAI(
+            base_url=AZURE_OPENAI_ENDPOINT,
+            api_key=token_provider,
+            timeout=AZURE_OPENAI_TIMEOUT_SECONDS,
+            max_retries=0,
+        )
+        _azure_credential = credential
+    return _azure_client
+
+
+async def close_azure_client():
+    """Close the optional Azure client and credential during shutdown."""
+    global _azure_client, _azure_credential
+    try:
+        if _azure_client is not None:
+            await _azure_client.close()
+    finally:
+        if _azure_credential is not None:
+            _azure_credential.close()
+        _azure_client = None
+        _azure_credential = None
+
+
+def model_for_provider(provider):
+    if provider == "ollama":
+        return OLLAMA_MODEL
+    if provider == "azure":
+        return AZURE_OPENAI_MODEL
+    raise ValueError("Unsupported AI provider.")
+
+
+async def _azure_status():
+    try:
+        response = await _get_azure_client().models.list()
+    except (APIConnectionError, APITimeoutError, ClientAuthenticationError) as error:
+        raise AzureUnavailable("Azure OpenAI is unavailable.") from error
+    except OpenAIError as error:
+        raise AzureResponseError("Azure OpenAI returned an invalid response.") from error
+
+    available = any(
+        getattr(model, "id", None) == AZURE_OPENAI_MODEL
+        for model in response.data
+    )
+    return {
+        "status": "online" if available else "model_unavailable",
+        "reachable": True,
+        "model": AZURE_OPENAI_MODEL,
+        "model_available": available,
+    }
+
+
+async def get_provider_status(provider="ollama"):
+    """Return status for the selected chat provider."""
+    if provider == "ollama":
+        return await get_status()
+    if provider != "azure":
+        raise ValueError("Unsupported AI provider.")
+    try:
+        return await _azure_status()
+    except AzureError as error:
+        logger.warning("Azure OpenAI status check failed: %s", error)
+        return {
+            "status": "offline",
+            "reachable": False,
+            "model": AZURE_OPENAI_MODEL,
+            "model_available": False,
+        }
 
 
 async def _generate(
@@ -649,6 +746,116 @@ async def stream_answer_question(question, server_context, use_rag=True):
             server_timings.get("eval_count"),
         )
         _inference_lock.release()
+
+
+async def answer_question_with_provider(
+    question,
+    server_context,
+    use_rag=True,
+    provider="ollama",
+):
+    """Answer through the selected provider using the shared evidence prompt."""
+    if provider == "ollama":
+        return await answer_question(question, server_context, use_rag=use_rag)
+    if provider != "azure":
+        raise ValueError("Unsupported AI provider.")
+
+    incident_context = (
+        await _retrieve_incident_context(question)
+        if use_rag
+        else []
+    )
+    prompt = _answer_prompt(question, server_context, incident_context)
+    try:
+        response = await _get_azure_client().chat.completions.create(
+            model=AZURE_OPENAI_MODEL,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            max_completion_tokens=MAX_ANSWER_TOKENS,
+            temperature=0.2,
+        )
+    except (APIConnectionError, APITimeoutError, ClientAuthenticationError) as error:
+        raise AzureUnavailable("Azure OpenAI is unavailable or timed out.") from error
+    except OpenAIError as error:
+        raise AzureResponseError(
+            "Azure OpenAI returned an invalid response."
+        ) from error
+
+    try:
+        answer = response.choices[0].message.content
+        return _answer_text(answer)
+    except (IndexError, AttributeError, OllamaResponseError) as error:
+        raise AzureResponseError(
+            "Azure OpenAI returned an invalid assistant response."
+        ) from error
+
+
+async def stream_answer_question_with_provider(
+    question,
+    server_context,
+    use_rag=True,
+    provider="ollama",
+):
+    """Stream through the selected provider using the shared evidence prompt."""
+    if provider == "ollama":
+        async for answer in stream_answer_question(
+            question,
+            server_context,
+            use_rag=use_rag,
+        ):
+            yield answer
+        return
+    if provider != "azure":
+        raise ValueError("Unsupported AI provider.")
+
+    incident_context = (
+        await _retrieve_incident_context(question)
+        if use_rag
+        else []
+    )
+    prompt = _answer_prompt(question, server_context, incident_context)
+    stream = None
+    response_parts = []
+    response_length = 0
+    try:
+        async with asyncio.timeout(AZURE_OPENAI_TIMEOUT_SECONDS):
+            stream = await _get_azure_client().chat.completions.create(
+                model=AZURE_OPENAI_MODEL,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                max_completion_tokens=MAX_ANSWER_TOKENS,
+                temperature=0.2,
+                stream=True,
+            )
+            async for chunk in stream:
+                for choice in chunk.choices:
+                    content = choice.delta.content
+                    if content:
+                        response_length += len(content)
+                        if response_length > MAX_ANSWER_CHARS:
+                            raise AzureResponseError(
+                                "Azure OpenAI's answer exceeded the response length limit."
+                            )
+                        response_parts.append(content)
+                        yield content
+    except TimeoutError as error:
+        raise AzureUnavailable("The Azure OpenAI stream timed out.") from error
+    except (APIConnectionError, APITimeoutError, ClientAuthenticationError) as error:
+        raise AzureUnavailable("Azure OpenAI is unavailable or timed out.") from error
+    except OpenAIError as error:
+        raise AzureResponseError(
+            "Azure OpenAI returned an invalid streaming response."
+        ) from error
+    finally:
+        if stream is not None:
+            await stream.close()
+
+    if not response_parts or not "".join(response_parts).strip():
+        raise AzureResponseError("Azure OpenAI returned an empty assistant response.")
 
 
 async def generate_analysis(server_context):
