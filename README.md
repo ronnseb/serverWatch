@@ -1,20 +1,18 @@
 # ServerWatch
 
-**My self-hosted dashboard for monitoring my home server.**
+A self-hosted server monitoring dashboard with AI-powered incident analysis.
 
-ServerWatch is a project I built to monitor my own Linux server and the services running on it. It gives me an overview of CPU, RAM, storage, network activity and Docker containers through one dashboard.
+I built ServerWatch for my own Debian home server. It's a single dashboard for system resources, Docker containers, network activity and past incidents.
 
-My server runs several services, including **Family Files** for file storage and a **Minecraft server** that my friends can connect to through Playit. I also use Tailscale and a host firewall to keep remote access private and controlled.
+AI analysis can run on local models through Ollama or cloud models through Azure OpenAI. A retrieval-augmented generation (RAG) system gives the model extra operational context from historical incident data.
 
-I built ServerWatch to make managing my server easier while learning more about Linux, Docker, networking and full-stack development.
+The project covers Linux system monitoring, container management, networking, full-stack development and AI integration.
 
----
+## Dashboard
 
-## Dashboard preview
+<img width="1812" height="825" alt="ServerWatch dashboard" src="https://github.com/user-attachments/assets/69b5f356-4179-44d1-b9ff-1aee30648297" />
 
-<img width="1812" height="825" alt="image" src="https://github.com/user-attachments/assets/69b5f356-4179-44d1-b9ff-1aee30648297" />
-<img width="1798" height="615" alt="image" src="https://github.com/user-attachments/assets/36ad7d0d-f48b-4472-9ce9-ff4297a97a83" />
-
+<img width="1798" height="615" alt="ServerWatch monitoring overview" src="https://github.com/user-attachments/assets/36ad7d0d-f48b-4472-9ce9-ff4297a97a83" />
 
 ## Features
 
@@ -24,84 +22,113 @@ I built ServerWatch to make managing my server easier while learning more about 
 - Server uptime and historical resource usage.
 
 ### Docker monitoring
-- Running and stopped container overview.
+- Overview of running and stopped containers.
 - Container resource usage and health information.
 - Expandable container details.
 - Docker lifecycle events and historical data.
-  
-<img width="1736" height="951" alt="image" src="https://github.com/user-attachments/assets/eeda2bc7-cf64-4997-b7cf-3eaeef5a09b6" />
 
+<img width="1736" height="951" alt="Docker monitoring" src="https://github.com/user-attachments/assets/eeda2bc7-cf64-4997-b7cf-3eaeef5a09b6" />
 
 ServerWatch is read-only and does not provide Docker start, stop or restart controls.
 
-### AI analysis
-- Local AI integration through Ollama.
-- AI chat and streamed responses.
-- Analysis of system metrics, history and Docker information.
-- Saved monitoring insights.
+### AI-powered incident analysis
 
-<img width="1746" height="715" alt="image" src="https://github.com/user-attachments/assets/2b3e8d91-2221-4e40-bd93-5c7a2173c89e" />
+The AI helps interpret monitoring data and investigate past incidents.
 
-## My server
+- AI chat with streaming responses.
+- Analysis of system metrics, monitoring history and Docker events.
+- Historical incident retrieval using RAG.
+- Local inference through Ollama.
+- Cloud inference through Azure OpenAI.
+- Model provider selection.
+- Saved AI-generated monitoring insights.
 
-My server runs Debian Linux and hosts several services:
+For RAG, Nomic Embed Text generates embeddings of historical incidents, which are used to retrieve relevant context for AI questions.
 
-| Service | Purpose |
-| --- | --- |
-| Family Files | Family file storage |
-| Minecraft server | Minecraft multiplayer through Playit |
-| ServerWatch | Server monitoring dashboard |
-| Ollama | Local AI analysis |
-| Tailscale | Private network access |
-| Host firewall | Controls network access |
+<img width="1746" height="715" alt="ServerWatch AI interface" src="https://github.com/user-attachments/assets/2b3e8d91-2221-4e40-bd93-5c7a2173c89e" />
 
-ServerWatch helps me keep track of these services and understand how my server is performing.
+## Architecture
+
+ServerWatch has a React frontend and a Python FastAPI backend.
+
+The backend collects system and Docker information, stores monitoring history in SQLite and provides context to the AI service.
+
+The AI layer supports two inference providers:
+- Ollama for locally hosted models, including Qwen 2.5 3B.
+- Azure OpenAI for cloud-hosted models, including GPT-4.1 mini.
+
+When RAG is enabled, the backend uses historical incident embeddings to retrieve relevant records before generating an answer.
+
+```mermaid
+flowchart TD
+    Browser["Browser"]
+    Frontend["React + Vite"]
+    API["FastAPI backend"]
+
+    Linux["Linux system metrics"]
+    Docker["Docker API"]
+    DB[("SQLite database")]
+
+    RAG["Incident retrieval"]
+    Nomic["Nomic Embed Text"]
+    Ollama["Ollama / Qwen 2.5 3B"]
+    Azure["Azure OpenAI / GPT-4.1 mini"]
+
+    Browser --> Frontend
+    Frontend --> API
+
+    API --> Linux
+    API --> Docker
+    API --> DB
+
+    API --> RAG
+    DB --> RAG
+    RAG --> Nomic
+    RAG --> Ollama
+    RAG --> Azure
+```
 
 ## Technology stack
 
 | Area | Technology |
-| --- | --- |
+|---|---|
 | Frontend | React, JavaScript, Vite |
 | Backend | Python, FastAPI, Uvicorn |
-| Monitoring | psutil, Linux hardware interfaces |
+| Monitoring | psutil, Linux system interfaces |
 | Containers | Docker SDK |
 | Database | SQLite |
-| AI | Ollama, httpx |
+| AI inference | Ollama, Azure OpenAI |
+| Language models | Qwen 2.5 3B, GPT-4.1 mini |
+| Embeddings | Nomic Embed Text |
+| Retrieval | Vector embeddings, cosine similarity |
 | Networking | Tailscale, host firewall |
 | Operating system | Debian Linux |
 
-## Architecture
+## My server
 
-The React frontend communicates with a FastAPI backend running on my server. The backend collects system and Docker information, stores historical data in SQLite and optionally communicates with Ollama.
+ServerWatch runs on my Debian home server, which hosts several services:
 
-```mermaid
-flowchart TD
-    Laptop["My laptop / Browser"]
-    Frontend["React + Vite"]
-    VPN["Tailscale"]
-    API["FastAPI backend"]
-    Linux["Linux hardware and metrics"]
-    Docker["Docker containers"]
-    DB[("SQLite database")]
-    AI["Ollama AI"]
+| Service | Purpose |
+|---|---|
+| Family Files | Family file storage |
+| Minecraft server | Multiplayer server accessed through Playit |
+| ServerWatch | Monitoring dashboard |
+| Ollama | Local AI inference |
+| Tailscale | Private network access |
+| Host firewall | Network access control |
 
-    Laptop --> Frontend
-    Frontend --> VPN
-    VPN --> API
-    API --> Linux
-    API --> Docker
-    API --> DB
-    API --> AI
-```
+I access the dashboard through my private Tailscale network. It isn't exposed directly to the public internet.
 
 ## Getting started
 
 ### Requirements
+
 - Linux
 - Python 3.11+
 - Node.js and npm
-- Docker (optional)
-- Ollama (optional)
+- Docker (optional, for Docker monitoring)
+- Ollama (optional, for local AI inference)
+- Azure deployment and credentials (optional, for Azure AI)
 
 ### Backend
 
@@ -113,6 +140,8 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
+Configure the required environment variables in `.env`.
+
 Start the development backend:
 
 ```sh
@@ -121,7 +150,11 @@ export SERVERWATCH_BIND_HOST=127.0.0.1
 python run_server.py
 ```
 
-The API runs on port `8000`. Documentation is available at `/docs`.
+The API runs on port `8000`.
+
+Interactive API documentation is available at:
+
+`http://localhost:8000/docs`
 
 ### Frontend
 
@@ -132,42 +165,29 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL shown in the terminal, normally `http://localhost:5173`.
+Open the Vite URL shown in the terminal, normally:
 
-## Environment variables
+`http://localhost:5173`
 
-### Backend
+### AI configuration
 
-| Variable | Purpose |
-| --- | --- |
-| `SERVERWATCH_ENV` | Development or production mode |
-| `SERVERWATCH_BIND_HOST` | Backend listening address |
-| `SERVERWATCH_PORT` | Backend port |
-| `SERVERWATCH_CORS_ORIGINS` | Allowed frontend origins |
-| `OLLAMA_BASE_URL` | Ollama API address |
-| `OLLAMA_MODEL` | Ollama model name |
+For local inference, configure an accessible Ollama instance and select the model you want.
 
-### Frontend
-
-| Variable | Purpose |
-| --- | --- |
-| `VITE_API_BASE_URL` | Backend API address |
-
-The SQLite database path is fixed at `/mnt/mirror/serverwatch/data/serverwatch.db`.
+For Azure AI, configure Azure credentials and an available model deployment. The backend uses Azure identity authentication, so credentials aren't exposed in the frontend.
 
 ## API
 
-The FastAPI backend provides these main endpoints:
+These are the main FastAPI endpoints:
 
 | Method | Endpoint | Purpose |
-| --- | --- | --- |
-| GET | `/metrics` | System metrics |
+|---|---|---|
+| GET | `/metrics` | Current system metrics |
 | GET | `/hardware` | Hardware information |
 | GET | `/network` | Network statistics |
 | GET | `/metrics/history` | Historical metrics |
 | GET | `/containers` | Docker containers |
 | GET | `/containers/{container_id}/details` | Container details |
-| GET | `/ai/status` | Ollama status |
+| GET | `/ai/status` | AI provider status |
 | POST | `/ai/chat` | AI chat |
 | POST | `/ai/chat/stream` | Streaming AI chat |
 | POST | `/ai/analyze` | AI analysis |
@@ -177,39 +197,45 @@ Full API documentation is available through FastAPI at `/docs`.
 
 ## Database
 
-ServerWatch uses SQLite to store monitoring history and AI insights.
+ServerWatch uses SQLite to store monitoring history, Docker events, incident information and AI insights.
 
-Database location:
+The production database is stored at:
 
 `/mnt/mirror/serverwatch/data/serverwatch.db`
 
 Important tables include:
+
 - `system_metrics`
 - `container_metrics`
 - `docker_events`
 - `docker_event_collector_state`
+- `incident_embeddings`
 - `insights`
 
 ## Security and deployment
 
-I use Tailscale for private access to my server and a host firewall to control incoming network connections.
+ServerWatch is designed for private network access.
 
-ServerWatch is intended to be accessible through the private network rather than the public internet. It does not have its own login system, so network access restrictions are important.
+- Tailscale provides private remote access.
+- A host firewall controls incoming connections.
+- The backend accesses Docker locally.
+- The Docker socket is not exposed over the network.
+- The application does not currently implement its own user authentication, so network access restrictions are important.
 
-The backend accesses Docker locally and does not expose the Docker socket over the network.
-
-My development workflow is to write code on my laptop using VS Code, push changes to GitHub and deploy them to my server.
+I develop on my laptop in VS Code, push changes to GitHub and deploy them to my home server.
 
 ## Future improvements
 
-Some things I would like to improve:
 - More detailed hardware monitoring.
-- Better service monitoring and alerts.
+- Improved service monitoring and alerting.
 - More complete Docker event history.
-- Improved AI response speed.
+- Faster AI responses.
+- Better incident analysis and retrieval.
 
 ## Why I built it
 
-I built ServerWatch because I wanted a better way to monitor the server that runs my family's files, my Minecraft server and my other self-hosted services.
+I built ServerWatch to solve a problem in my own home server environment and to get practical experience with Linux administration, Docker, networking and full-stack development.
 
-It is a practical tool for my own setup, but also a way to develop my skills in Linux administration, Docker, networking, Python and React.
+It has also let me try AI integration, local model hosting, cloud inference and RAG in a real application.
+
+The project is actively developed. I use it as a monitoring tool and as a way to learn.
