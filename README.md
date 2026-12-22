@@ -1,12 +1,10 @@
 # ServerWatch
 
-A self-hosted server monitoring dashboard with AI-powered incident analysis.
+A self-hosted server monitoring dashboard with AI-assisted incident analysis.
 
-I built ServerWatch for my own Debian home server. It's a single dashboard for system resources, Docker containers, network activity and past incidents.
+ServerWatch is a monitoring dashboard I built for my own Debian home server. It brings system resources, Docker containers, network activity and historical monitoring data together in one interface.
 
-AI analysis can run on local models through Ollama or cloud models through Azure OpenAI. A retrieval-augmented generation (RAG) system gives the model extra operational context from historical incident data.
-
-The project covers Linux system monitoring, container management, networking, full-stack development and AI integration.
+It also includes an AI assistant that can analyse monitoring data and investigate historical incidents. It supports locally hosted models through Ollama and cloud models through Azure OpenAI. When Retrieval-Augmented Generation (RAG) is enabled, relevant historical records are retrieved and provided as additional context to the selected model.
 
 ## Dashboard
 
@@ -17,11 +15,14 @@ The project covers Linux system monitoring, container management, networking, fu
 ## Features
 
 ### System monitoring
+
 - Live CPU, RAM, disk and network statistics.
 - Hardware and storage information.
-- Server uptime and historical resource usage.
+- Server uptime.
+- Historical resource usage.
 
 ### Docker monitoring
+
 - Overview of running and stopped containers.
 - Container resource usage and health information.
 - Expandable container details.
@@ -29,35 +30,144 @@ The project covers Linux system monitoring, container management, networking, fu
 
 <img width="1736" height="951" alt="Docker monitoring" src="https://github.com/user-attachments/assets/eeda2bc7-cf64-4997-b7cf-3eaeef5a09b6" />
 
-ServerWatch is read-only and does not provide Docker start, stop or restart controls.
+ServerWatch uses Docker for monitoring only. It does not provide controls to start, stop or restart containers.
 
-### AI-powered incident analysis
+### AI-assisted incident analysis
 
-The AI helps interpret monitoring data and investigate past incidents.
+The AI assistant helps interpret server telemetry and investigate historical incidents.
 
 - AI chat with streaming responses.
-- Analysis of system metrics, monitoring history and Docker events.
+- Analysis of system metrics and historical monitoring data.
+- Docker lifecycle event analysis.
 - Historical incident retrieval using RAG.
 - Local inference through Ollama.
 - Cloud inference through Azure OpenAI.
 - Model provider selection.
 - Saved AI-generated monitoring insights.
 
-For RAG, Nomic Embed Text generates embeddings of historical incidents, which are used to retrieve relevant context for AI questions.
+For RAG, Nomic Embed Text generates vector embeddings of historical incident records. When a question is submitted, relevant records are retrieved and included as context for the selected language model.
+
+The AI assistant is intended to support incident investigation, not automatically diagnose or establish root causes.
 
 <img width="1746" height="715" alt="ServerWatch AI interface" src="https://github.com/user-attachments/assets/2b3e8d91-2221-4e40-bd93-5c7a2173c89e" />
 
+## AI provider and RAG evaluation
+
+I tested the AI assistant using two synthetic server incidents from December 1 and December 5, 2026.
+
+Each incident was tested using four configurations:
+
+- Ollama with RAG.
+- Ollama without RAG.
+- Azure OpenAI with RAG.
+- Azure OpenAI without RAG.
+
+I wanted to see how retrieval affects historical incident analysis and how local inference compares with cloud inference.
+
+### Test results
+
+| Configuration | December 1 | December 5 |
+|---|---:|---:|
+| Ollama + RAG | 195.7 s | 104.9 s |
+| Ollama without RAG | 141.9 s | 170.3 s |
+| Azure + RAG | 4.3 s | 7.0 s |
+| Azure without RAG | 2.4 s | 2.9 s |
+
+These are individual test response times, not benchmark averages.
+
+### Example: December 1 incident
+
+Question:
+
+> What happened to the server on December 1? Look at CPU, RAM and Docker events to identify what went wrong.
+
+| Configuration | Result |
+|---|---|
+| Ollama + RAG | Retrieved relevant incident information but misinterpreted some memory values and made unsupported causal assumptions. |
+| Ollama without RAG | Used unrelated current telemetry and could not identify the historical Docker events. |
+| Azure + RAG | Retrieved the relevant monitoring and Docker records and reconstructed the incident timeline. It still made an unsupported causal conclusion. |
+| Azure without RAG | Used current telemetry and reported that Docker events were unavailable. |
+
+<table>
+  <tr>
+    <th></th>
+    <th width="45%">Ollama (Qwen 2.5 3B)</th>
+    <th width="45%">Azure OpenAI (GPT-4.1 mini)</th>
+  </tr>
+  <tr>
+    <th>RAG on</th>
+    <td valign="top"><img width="665" height="383" alt="image" src="https://github.com/user-attachments/assets/470ef1b4-d9e1-4d1e-9baf-c025910b6bbe" />
+</td>
+    <td valign="top"><img width="687" height="225" alt="image" src="https://github.com/user-attachments/assets/aff0bd93-c2cb-4c4f-a8ec-0328d7ec1bd5" />
+</td>
+  </tr>
+  <tr>
+    <th>RAG off</th> 
+    <td valign="top"><img width="675" height="231" alt="image" src="https://github.com/user-attachments/assets/a508483c-feb8-4d4e-b296-1aeaa6ed89b0" />
+</td>
+    <td valign="top"><img width="692" height="240" alt="image" src="https://github.com/user-attachments/assets/f44d21da-c6ea-483d-a60b-bc6ab3408ba2" />
+</td>
+  </tr>
+</table>
+
+### Example: December 5 incident
+
+Question:
+
+> What happened to the server on December 5? Check disk usage, network activity and Docker events. What should I investigate to prevent this happening again?
+
+| Configuration | Result |
+|---|---|
+| Ollama + RAG | Identified the disk and network abnormalities but initially missed part of the disk timeline and made unsupported assumptions about the container restart. |
+| Ollama without RAG | Failed to retrieve the historical incident and focused on Docker daemon availability. |
+| Azure + RAG | Correctly identified the disk increase, network degradation and Docker lifecycle sequence. It distinguished correlation from proven causation. |
+| Azure without RAG | Used current telemetry instead of the historical incident and missed the synthetic events. |
+
+<table>
+  <tr>
+    <th></th>
+    <th width="45%">Ollama (Qwen 2.5 3B)</th>
+    <th width="45%">Azure OpenAI (GPT-4.1 mini)</th>
+  </tr>
+  <tr>
+    <th>RAG on</th>
+    <td valign="top"><img width="683" height="373" alt="edited" src="https://github.com/user-attachments/assets/a31edf12-1574-41b6-947e-8bba5aa222c4" />
+</td>
+    <td valign="top"><img width="681" height="320" alt="image" src="https://github.com/user-attachments/assets/ff5f24cf-4640-44ff-90c1-1b4db0121d0c" />
+</td>
+  </tr>
+  <tr>
+    <th>RAG off</th>
+    <td valign="top"><img width="680" height="356" alt="image" src="https://github.com/user-attachments/assets/af99b54f-a74f-460e-8474-83ee049e2249" />
+</td>
+    <td valign="top"><img width="677" height="272" alt="image" src="https://github.com/user-attachments/assets/29a4a55a-84b9-44c6-bdf8-95be5db4ecf7" />
+</td>
+  </tr>
+</table>
+
+### Evaluation findings
+
+- With RAG, the models could access synthetic incident records that they missed without it.
+- Azure OpenAI with RAG gave the most accurate incident summaries in these tests.
+- Ollama with RAG retrieved relevant information, but it was slower and interpreted it less consistently.
+- Without RAG, the models often used current server telemetry instead of the requested historical incident.
+
+Retrieving the right records didn't guarantee a correct answer. Models sometimes omitted measurements, confused timestamps or claimed causes the data didn't support.
+
+These tests use only two synthetic incidents, with one question each, so treat them as examples and not a formal benchmark.
+
 ## Architecture
 
-ServerWatch has a React frontend and a Python FastAPI backend.
+ServerWatch uses a React frontend and a Python FastAPI backend.
 
-The backend collects system and Docker information, stores monitoring history in SQLite and provides context to the AI service.
+The backend collects system and Docker information, stores monitoring history in SQLite and provides data to the frontend and AI service.
 
-The AI layer supports two inference providers:
-- Ollama for locally hosted models, including Qwen 2.5 3B.
-- Azure OpenAI for cloud-hosted models, including GPT-4.1 mini.
+The AI service supports two inference providers:
 
-When RAG is enabled, the backend uses historical incident embeddings to retrieve relevant records before generating an answer.
+- Ollama for locally hosted language models.
+- Azure OpenAI for cloud-hosted language models.
+
+When RAG is enabled, historical incident records are embedded using Nomic Embed Text. Relevant records are retrieved using vector similarity and passed to the selected language model as additional context.
 
 ```mermaid
 flowchart TD
@@ -83,7 +193,8 @@ flowchart TD
 
     API --> RAG
     DB --> RAG
-    RAG --> Nomic
+    Nomic --> RAG
+
     RAG --> Ollama
     RAG --> Azure
 ```
@@ -152,7 +263,7 @@ python run_server.py
 
 The API runs on port `8000`.
 
-Interactive API documentation is available at:
+Interactive API documentation:
 
 `http://localhost:8000/docs`
 
@@ -174,6 +285,8 @@ Open the Vite URL shown in the terminal, normally:
 For local inference, configure an accessible Ollama instance and select the model you want.
 
 For Azure AI, configure Azure credentials and an available model deployment. The backend uses Azure identity authentication, so credentials aren't exposed in the frontend.
+
+AI features depend on the selected provider being configured and accessible.
 
 ## API
 
@@ -222,20 +335,19 @@ ServerWatch is designed for private network access.
 - The Docker socket is not exposed over the network.
 - The application does not currently implement its own user authentication, so network access restrictions are important.
 
-I develop on my laptop in VS Code, push changes to GitHub and deploy them to my home server.
+I develop on my laptop, push changes to GitHub and deploy them to my home server.
 
 ## Future improvements
 
 - More detailed hardware monitoring.
 - Improved service monitoring and alerting.
 - More complete Docker event history.
-- Faster AI responses.
-- Better incident analysis and retrieval.
+- Faster local AI responses.
+- Improved historical incident retrieval.
+- More accurate evidence-based AI analysis.
 
 ## Why I built it
 
-I built ServerWatch to solve a problem in my own home server environment and to get practical experience with Linux administration, Docker, networking and full-stack development.
+I built ServerWatch to solve a problem in my own home server environment and to gain practical experience with Linux administration, Docker, networking and full-stack development.
 
-It has also let me try AI integration, local model hosting, cloud inference and RAG in a real application.
-
-The project is actively developed. I use it as a monitoring tool and as a way to learn.
+It has also let me try AI integration, local model hosting, cloud inference and RAG in a real application. I'm still developing it, and I use it both to monitor my server and to learn.
