@@ -49,7 +49,8 @@ For RAG, Nomic Embed Text generates vector embeddings of historical incident rec
 
 The AI assistant is intended to support incident investigation, not automatically diagnose or establish root causes.
 
-<img width="1746" height="715" alt="ServerWatch AI interface" src="https://github.com/user-attachments/assets/2b3e8d91-2221-4e40-bd93-5c7a2173c89e" />
+<img width="1551" height="662" alt="image" src="https://github.com/user-attachments/assets/70fd280b-cbc5-430c-86c3-17862b0d58cf" />
+(Server Analysis still in development)
 
 ## AI provider and RAG evaluation
 
